@@ -13,6 +13,32 @@ namespace BacktestRunner
     {
         static readonly HttpClient Http = new () { Timeout = TimeSpan.FromSeconds (30) };
 
+        // ═══════════════════════════════════════════════════
+        //  ЧЕСТНЫЕ ДОПУЩЕНИЯ БЭКТЕСТА (см. strategy-review, раздел 4)
+        // ═══════════════════════════════════════════════════
+        // Комиссия спота Binance (taker) — 0.1% за сделку в каждую сторону.
+        const decimal SpotTakerCommissionRate = 0.001m;
+        // Скидка 25% при оплате комиссии в BNB: 0.075%. Включается флагом --bnb-discount.
+        const decimal SpotTakerCommissionRateWithBnbDiscount = 0.00075m;
+        // Проскальзывание по умолчанию 0.05% в каждую сторону (--slippage-rate=).
+        const decimal DefaultSlippageRate = 0.0005m;
+        // Размер позиции как в живой торговле: бюджет убытка 1% баланса,
+        // нотионал = бюджет / дистанция стопа, кап нотионала 25% баланса
+        // (TradingSettings.MaxPositionPercent), ниже MIN_NOTIONAL сделка пропускается,
+        // а НЕ поднимается до минимума.
+        const decimal DefaultRiskFraction = 0.01m;
+        const decimal DefaultMaxNotionalFraction = 0.25m;
+        const decimal DefaultMinNotional = 6m;
+        // Параметры по умолчанию = живые настройки TradingSettings.cs:
+        // FastSmaPeriod=13, SlowSmaPeriod=34, StopLossPercent=0.01, TakeProfitPercent=0.02.
+        const int DefaultFastSmaPeriod = 13;
+        const int DefaultSlowSmaPeriod = 34;
+        const decimal DefaultStopLossFraction = 0.01m;
+        const decimal DefaultTakeProfitFraction = 0.02m;
+        // Profit factor при нулевых убытках и положительной прибыли не бесконечен
+        // в отчёте, а capped этим значением; деньги видны в GrossProfit/GrossLoss.
+        const decimal ProfitFactorCapWhenNoLosses = 999m;
+
         static async Task Main (string[] args)
         {
             Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -21,10 +47,17 @@ namespace BacktestRunner
             string interval = "1h";
             int candles = 2200;
             decimal capital = 1000m;
+            bool runSweep = true;
+            BacktestOptions options = new BacktestOptions ();
 
             foreach (string arg in args)
             {
-                if (arg.StartsWith ("--pairs="))
+                if (arg == "--help" || arg == "-h")
+                {
+                    PrintUsage ();
+                    return;
+                }
+                else if (arg.StartsWith ("--pairs="))
                 {
                     pairs = arg.Substring ("--pairs=".Length).Split (',');
                 }
@@ -36,21 +69,97 @@ namespace BacktestRunner
                 {
                     candles = c;
                 }
-                else if (arg.StartsWith ("--capital=") && decimal.TryParse (arg.Substring ("--capital=".Length), NumberStyles.Any, CultureInfo.InvariantCulture, out decimal cap))
+                else if (TryParseDecimalArg (arg, "--capital=", out decimal cap))
                 {
                     capital = cap;
                 }
+                else if (arg == "--bnb-discount")
+                {
+                    options.CommissionRate = SpotTakerCommissionRateWithBnbDiscount;
+                }
+                else if (TryParseDecimalArg (arg, "--commission-rate=", out decimal commissionRate))
+                {
+                    options.CommissionRate = commissionRate;
+                }
+                else if (TryParseDecimalArg (arg, "--slippage-rate=", out decimal slippageRate))
+                {
+                    options.SlippageRate = slippageRate;
+                }
+                else if (TryParseDecimalArg (arg, "--risk-fraction=", out decimal riskFraction))
+                {
+                    options.RiskFraction = riskFraction;
+                }
+                else if (TryParseDecimalArg (arg, "--max-notional-fraction=", out decimal maxNotionalFraction))
+                {
+                    options.MaxNotionalFraction = maxNotionalFraction;
+                }
+                else if (TryParseDecimalArg (arg, "--min-notional=", out decimal minNotional))
+                {
+                    options.MinNotional = minNotional;
+                }
+                else if (arg.StartsWith ("--fast-sma=") && int.TryParse (arg.Substring ("--fast-sma=".Length), out int fastSma))
+                {
+                    options.FastSmaPeriod = fastSma;
+                }
+                else if (arg.StartsWith ("--slow-sma=") && int.TryParse (arg.Substring ("--slow-sma=".Length), out int slowSma))
+                {
+                    options.SlowSmaPeriod = slowSma;
+                }
+                else if (TryParseDecimalArg (arg, "--stop-loss=", out decimal stopLoss))
+                {
+                    options.StopLossFraction = stopLoss;
+                }
+                else if (TryParseDecimalArg (arg, "--take-profit=", out decimal takeProfit))
+                {
+                    options.TakeProfitFraction = takeProfit;
+                }
+                else if (arg == "--no-adaptive")
+                {
+                    options.UseAdaptive = false;
+                }
+                else if (arg == "--no-validator")
+                {
+                    options.UseValidator = false;
+                }
+                else if (arg == "--no-lsma")
+                {
+                    options.UseLsma = false;
+                }
+                else if (arg == "--no-news")
+                {
+                    options.NewsRequested = false;
+                }
+                else if (arg == "--no-sweep")
+                {
+                    runSweep = false;
+                }
+                else
+                {
+                    Console.WriteLine ($"❌ Неизвестный или некорректный аргумент: {arg}");
+                    PrintUsage ();
+                    return;
+                }
             }
+
+            if (!ValidateOptions (options, capital, candles))
+            {
+                return;
+            }
+
+            options.BarsPerYear = BarsPerYear (interval);
 
             Console.WriteLine ("════════════════════════════════════════════════════════════════");
             Console.WriteLine ("  БЭКТЕСТИНГ: Базовая стратегия vs Золотая архитектура (3 мес.)");
             Console.WriteLine ("════════════════════════════════════════════════════════════════");
+            PrintAssumptions (options, interval);
             Console.WriteLine ();
 
             List<BacktestResult> allBasicResults = new List<BacktestResult> ();
             List<BacktestResult> allEnhancedResults = new List<BacktestResult> ();
             List<BacktestResult> allSignalsResults = new List<BacktestResult> ();
             List<(string Pair, string Strategy, List<decimal> Curve)> allCurves = new List<(string, string, List<decimal>)> ();
+            List<Dictionary<string, object>> perPairReport = new List<Dictionary<string, object>> ();
+            Dictionary<string, List<Kline>> allData = new Dictionary<string, List<Kline>> ();
 
             foreach (string pair in pairs)
             {
@@ -63,11 +172,12 @@ namespace BacktestRunner
                     continue;
                 }
 
+                allData[pair] = klines;
                 Console.WriteLine ($"{klines.Count} свечей ({klines.First ().OpenTime:dd.MM} – {klines.Last ().OpenTime:dd.MM.yyyy})");
 
-                BacktestResult basicResult = RunBasicSmaStrategy (klines, capital);
-                BacktestResult enhancedResult = RunEnhancedStrategy (klines, capital);
-                BacktestResult allSignalsResult = RunAllSignalsStrategy (klines, capital);
+                BacktestResult basicResult = RunBasicSmaStrategy (klines, capital, options);
+                BacktestResult enhancedResult = RunEnhancedStrategy (klines, capital, options);
+                BacktestResult allSignalsResult = RunAllSignalsStrategy (klines, capital, options);
 
                 allBasicResults.Add (basicResult);
                 allEnhancedResults.Add (enhancedResult);
@@ -75,10 +185,19 @@ namespace BacktestRunner
                 allCurves.Add ((pair, "basic", basicResult.EquityCurve));
                 allCurves.Add ((pair, "enhanced", enhancedResult.EquityCurve));
                 allCurves.Add ((pair, "all_signals", allSignalsResult.EquityCurve));
+                perPairReport.Add (new Dictionary<string, object>
+                {
+                    { "pair", pair },
+                    { "buyAndHoldReturn", basicResult.BuyAndHoldReturn },
+                    { "basic", ResultJson (basicResult) },
+                    { "enhanced", ResultJson (enhancedResult) },
+                    { "allSignals", ResultJson (allSignalsResult) }
+                });
 
-                Console.WriteLine ($"  Базовая:  доходность={basicResult.TotalReturn,7:F2}%  winRate={basicResult.WinRate,5:F1}%  сделок={basicResult.TotalTrades,3}  maxDD={basicResult.MaxDrawdown,5:F2}%  Sharpe={basicResult.SharpeRatio,5:F2}");
-                Console.WriteLine ($"  Улучш.:   доходность={enhancedResult.TotalReturn,7:F2}%  winRate={enhancedResult.WinRate,5:F1}%  сделок={enhancedResult.TotalTrades,3}  maxDD={enhancedResult.MaxDrawdown,5:F2}%  Sharpe={enhancedResult.SharpeRatio,5:F2}");
-                Console.WriteLine ($"  Все信号:  доходность={allSignalsResult.TotalReturn,7:F2}%  winRate={allSignalsResult.WinRate,5:F1}%  сделок={allSignalsResult.TotalTrades,3}  maxDD={allSignalsResult.MaxDrawdown,5:F2}%  Sharpe={allSignalsResult.SharpeRatio,5:F2}");
+                Console.WriteLine ($"  Базовая:  доходность={basicResult.TotalReturn,7:F2}%  winRate={basicResult.WinRate,5:F1}%  сделок={basicResult.TotalTrades,3}  maxDD={basicResult.MaxDrawdown,5:F2}%  Sharpe={basicResult.SharpeRatio,5:F2}  PF={basicResult.ProfitFactor,5:F2}  комиссии={basicResult.TotalFees,6:F2}  пропущено<MIN_NOTIONAL={basicResult.SkippedMinNotional}");
+                Console.WriteLine ($"  Улучш.:   доходность={enhancedResult.TotalReturn,7:F2}%  winRate={enhancedResult.WinRate,5:F1}%  сделок={enhancedResult.TotalTrades,3}  maxDD={enhancedResult.MaxDrawdown,5:F2}%  Sharpe={enhancedResult.SharpeRatio,5:F2}  PF={enhancedResult.ProfitFactor,5:F2}  комиссии={enhancedResult.TotalFees,6:F2}  пропущено<MIN_NOTIONAL={enhancedResult.SkippedMinNotional}");
+                Console.WriteLine ($"  Все信号:  доходность={allSignalsResult.TotalReturn,7:F2}%  winRate={allSignalsResult.WinRate,5:F1}%  сделок={allSignalsResult.TotalTrades,3}  maxDD={allSignalsResult.MaxDrawdown,5:F2}%  Sharpe={allSignalsResult.SharpeRatio,5:F2}  PF={allSignalsResult.ProfitFactor,5:F2}  комиссии={allSignalsResult.TotalFees,6:F2}  пропущено<MIN_NOTIONAL={allSignalsResult.SkippedMinNotional}");
+                Console.WriteLine ($"  Buy&Hold: доходность={basicResult.BuyAndHoldReturn,7:F2}%  (вся сумма в активе, с комиссией и проскальзыванием)");
                 Console.WriteLine ();
             }
 
@@ -104,6 +223,7 @@ namespace BacktestRunner
             decimal basicAvg = allBasicResults.Average (r => r.TotalReturn);
             decimal enhancedAvg = allEnhancedResults.Average (r => r.TotalReturn);
             decimal signalsAvg = allSignalsResults.Average (r => r.TotalReturn);
+            decimal buyHoldAvg = allBasicResults.Average (r => r.BuyAndHoldReturn);
             decimal basicWinRate = allBasicResults.Average (r => r.WinRate);
             decimal enhancedWinRate = allEnhancedResults.Average (r => r.WinRate);
             decimal signalsWinRate = allSignalsResults.Average (r => r.WinRate);
@@ -112,6 +232,7 @@ namespace BacktestRunner
             decimal signalsDD = allSignalsResults.Average (r => r.MaxDrawdown);
 
             Console.WriteLine ($"  Доходность:    {basicAvg,7:F2}% → {enhancedAvg,7:F2}% → {signalsAvg,7:F2}%");
+            Console.WriteLine ($"  Buy&Hold:      {buyHoldAvg,7:F2}% (среднее по парам, бенчмарк)");
             Console.WriteLine ($"  Win Rate:       {basicWinRate,6:F1}% → {enhancedWinRate,6:F1}% → {signalsWinRate,6:F1}%");
             Console.WriteLine ($"  Max Drawdown:   {basicDD,6:F2}% → {enhancedDD,6:F2}% → {signalsDD,6:F2}%");
 
@@ -119,13 +240,17 @@ namespace BacktestRunner
             for (int i = 0; i < allBasicResults.Count; i++)
             {
                 if (allEnhancedResults[i].TotalReturn > allBasicResults[i].TotalReturn)
+                {
                     pairsImproved++;
+                }
             }
             int pairsSignalsBetter = 0;
             for (int i = 0; i < allBasicResults.Count; i++)
             {
                 if (allSignalsResults[i].TotalReturn > allBasicResults[i].TotalReturn)
+                {
                     pairsSignalsBetter++;
+                }
             }
             Console.WriteLine ($"  Улучш vs базовая:   {pairsImproved}/{allBasicResults.Count} пар");
             Console.WriteLine ($"  Все信号 vs базовая: {pairsSignalsBetter}/{allBasicResults.Count} пар");
@@ -148,22 +273,27 @@ namespace BacktestRunner
             Console.WriteLine ();
 
             // ═══ JSON Report ═══
-            var report = new
+            Dictionary<string, object> report = new Dictionary<string, object>
             {
-                timestamp = DateTime.UtcNow.ToString ("o"),
-                pairs,
-                interval,
-                candles,
-                capital,
-                basic = PrintAggregatedJson ("Basic SMA+RSI", allBasicResults),
-                enhanced = PrintAggregatedJson ("Golden Architecture", allEnhancedResults),
-                comparison = new
-                {
-                    returnDelta = enhancedAvg - basicAvg,
-                    winRateDelta = enhancedWinRate - basicWinRate,
-                    drawdownDelta = enhancedDD - basicDD,
-                    pairsImproved,
-                    totalPairs = allBasicResults.Count
+                { "timestamp", DateTime.UtcNow.ToString ("o") },
+                { "pairs", pairs },
+                { "interval", interval },
+                { "candles", candles },
+                { "capital", capital },
+                { "assumptions", AssumptionsJson (options, interval) },
+                { "basic", PrintAggregatedJson ("Basic SMA+RSI", allBasicResults) },
+                { "enhanced", PrintAggregatedJson ("Golden Architecture", allEnhancedResults) },
+                { "allSignals", PrintAggregatedJson ("All Signals", allSignalsResults) },
+                { "perPair", perPairReport },
+                { "comparison", new Dictionary<string, object>
+                    {
+                        { "returnDelta", enhancedAvg - basicAvg },
+                        { "winRateDelta", enhancedWinRate - basicWinRate },
+                        { "drawdownDelta", enhancedDD - basicDD },
+                        { "avgBuyAndHoldReturn", buyHoldAvg },
+                        { "pairsImproved", pairsImproved },
+                        { "totalPairs", allBasicResults.Count }
+                    }
                 }
             };
             string jsonPath = Path.Combine (AppContext.BaseDirectory, "..", "..", "..", "..", "backtest_report.json");
@@ -171,19 +301,113 @@ namespace BacktestRunner
             Console.WriteLine ($"📋 JSON report saved to: {Path.GetFullPath (jsonPath)}");
             Console.WriteLine ();
 
-            // ═══ Parameter sweep ═══
-            Dictionary<string, List<Kline>> allData = new Dictionary<string, List<Kline>> ();
-            foreach (string pair in pairs)
+            // ═══ Parameter sweep (на тех же данных, что и основной прогон) ═══
+            if (runSweep)
             {
-                Console.Write ($"📥 Перезагрузка {pair} для sweep... ");
-                List<Kline> data = await DownloadKlinesAsync (pair, interval, candles);
-                Console.WriteLine ($"{data.Count} свечей");
-                if (data.Count >= 200)
-                {
-                    allData[pair] = data;
-                }
+                await RunParameterSweep (allData, capital, options);
             }
-            await RunParameterSweep (allData, capital);
+        }
+
+        static bool TryParseDecimalArg (string arg, string prefix, out decimal value)
+        {
+            value = 0m;
+            if (!arg.StartsWith (prefix))
+            {
+                return false;
+            }
+            return decimal.TryParse (arg.Substring (prefix.Length), NumberStyles.Any, CultureInfo.InvariantCulture, out value);
+        }
+
+        static bool ValidateOptions (BacktestOptions options, decimal capital, int candles)
+        {
+            if (capital <= 0m || candles < 200)
+            {
+                Console.WriteLine ("❌ --capital должен быть > 0, --candles >= 200");
+                return false;
+            }
+            if (options.CommissionRate < 0m || options.CommissionRate >= 0.05m
+                || options.SlippageRate < 0m || options.SlippageRate >= 0.05m)
+            {
+                Console.WriteLine ("❌ --commission-rate и --slippage-rate задаются долей (0.001 = 0.1%) и должны быть в [0, 0.05)");
+                return false;
+            }
+            if (options.RiskFraction <= 0m || options.RiskFraction > 0.5m
+                || options.MaxNotionalFraction <= 0m || options.MaxNotionalFraction > 1m
+                || options.MinNotional < 0m)
+            {
+                Console.WriteLine ("❌ --risk-fraction в (0, 0.5], --max-notional-fraction в (0, 1], --min-notional >= 0");
+                return false;
+            }
+            if (options.FastSmaPeriod < 2 || options.SlowSmaPeriod <= options.FastSmaPeriod
+                || options.StopLossFraction <= 0m || options.StopLossFraction >= 0.5m
+                || options.TakeProfitFraction <= 0m || options.TakeProfitFraction >= 2m)
+            {
+                Console.WriteLine ("❌ Нужны 2 <= --fast-sma < --slow-sma, --stop-loss в (0, 0.5), --take-profit в (0, 2); SL/TP задаются долей (0.01 = 1%)");
+                return false;
+            }
+            return true;
+        }
+
+        static void PrintUsage ()
+        {
+            Console.WriteLine ("Использование: BacktestRunner [опции]");
+            Console.WriteLine ("  --pairs=BTCUSDT,ETHUSDT      пары (по умолчанию BTC/ETH/BNB/SOL/XRP к USDT)");
+            Console.WriteLine ("  --interval=1h                таймфрейм свечей");
+            Console.WriteLine ("  --candles=2200               число свечей");
+            Console.WriteLine ("  --capital=1000               стартовый капитал на пару");
+            Console.WriteLine ("  --bnb-discount               комиссия 0.075% вместо спотовых 0.1%");
+            Console.WriteLine ("  --commission-rate=0.001      комиссия долей (0.001 = 0.1%)");
+            Console.WriteLine ("  --slippage-rate=0.0005       проскальзывание долей (0.0005 = 0.05%)");
+            Console.WriteLine ("  --risk-fraction=0.01         бюджет убытка на сделку, доля баланса");
+            Console.WriteLine ("  --max-notional-fraction=0.25 кап нотионала, доля баланса");
+            Console.WriteLine ("  --min-notional=6             MIN_NOTIONAL; ниже сделка пропускается");
+            Console.WriteLine ("  --fast-sma=13 --slow-sma=34  периоды SMA (как в TradingSettings)");
+            Console.WriteLine ("  --stop-loss=0.01             стоп долей (0.01 = 1%)");
+            Console.WriteLine ("  --take-profit=0.02           тейк долей (0.02 = 2%)");
+            Console.WriteLine ("  --no-adaptive                ablation: выключить AdaptiveAgent (enhanced)");
+            Console.WriteLine ("  --no-validator               ablation: выключить Validator (enhanced)");
+            Console.WriteLine ("  --no-lsma                    ablation: выключить LSMA-фильтр");
+            Console.WriteLine ("  --no-news                    ablation: NewsSentinel (в бэктесте не эмулируется, см. ниже)");
+            Console.WriteLine ("  --no-sweep                   не запускать подбор порогов в конце");
+        }
+
+        static void PrintAssumptions (BacktestOptions options, string interval)
+        {
+            Console.WriteLine ($"  Допущения: комиссия={options.CommissionRate * 100m:F3}%/сторона, проскальзывание={options.SlippageRate * 100m:F3}%/сторона, интервал={interval}");
+            Console.WriteLine ("  Сигнал по закрытой свече i, исполнение по open свечи i+1; SL/TP по high/low внутри свечи, при обоих — приоритет стопа.");
+            Console.WriteLine ($"  SMA {options.FastSmaPeriod}/{options.SlowSmaPeriod}, SL={options.StopLossFraction * 100m:F2}%, TP={options.TakeProfitFraction * 100m:F2}% (TradingSettings); сайзинг: риск {options.RiskFraction * 100m:F2}% баланса / дистанция стопа, кап нотионала {options.MaxNotionalFraction * 100m:F0}% баланса, MIN_NOTIONAL={options.MinNotional} (ниже — пропуск сделки).");
+            Console.WriteLine ($"  Эшелоны enhanced: Adaptive={(options.UseAdaptive ? "вкл" : "ВЫКЛ")}, Validator={(options.UseValidator ? "вкл" : "ВЫКЛ")}, LSMA={(options.UseLsma ? "вкл" : "ВЫКЛ")}.");
+            Console.WriteLine ("  ⚠️ NewsSentinel в бэктесте НЕ эмулируется (нет исторических новостей): --no-news ничего не меняет, живой результат может отличаться.");
+            Console.WriteLine ("  ⚠️ Validator эмулируется упрощённо (risk-flag: объём/ATR/RSI), а не живой SignalValidator с confidence; Adaptive — приближение живой логики, SL/TP фиксируются на входе.");
+            Console.WriteLine ($"  Sharpe: доходности по свечам equity curve, годовизация sqrt({options.BarsPerYear:F0}) баров/год, безрисковая ставка 0. PF — по деньгам, maxDD — по equity curve (mark-to-market по close).");
+        }
+
+        static Dictionary<string, object> AssumptionsJson (BacktestOptions options, string interval)
+        {
+            return new Dictionary<string, object>
+            {
+                { "interval", interval },
+                { "commissionRate", options.CommissionRate },
+                { "slippageRate", options.SlippageRate },
+                { "execution", "signal on closed candle i, fill at open of candle i+1 with slippage" },
+                { "stopTake", "intrabar high/low, stop priority when both hit, exit at stop/take price (or gap open) with slippage and commission" },
+                { "fastSmaPeriod", options.FastSmaPeriod },
+                { "slowSmaPeriod", options.SlowSmaPeriod },
+                { "stopLossFraction", options.StopLossFraction },
+                { "takeProfitFraction", options.TakeProfitFraction },
+                { "riskFraction", options.RiskFraction },
+                { "maxNotionalFraction", options.MaxNotionalFraction },
+                { "minNotional", options.MinNotional },
+                { "adaptiveEmulated", options.UseAdaptive },
+                { "validatorEmulated", options.UseValidator },
+                { "validatorNote", "simplified risk-flag emulation, not live SignalValidator confidence" },
+                { "lsmaEmulated", options.UseLsma },
+                { "newsEmulated", false },
+                { "newsNote", "NewsSentinel is not emulated: no historical news data; --no-news is a no-op" },
+                { "sharpeBarsPerYear", options.BarsPerYear },
+                { "profitFactor", "money-based: gross profit / gross loss" },
+                { "maxDrawdown", "from mark-to-market equity curve (close)" }
+            };
         }
 
         static void PrintAggregated (string label, List<BacktestResult> results)
@@ -195,13 +419,20 @@ namespace BacktestRunner
             decimal avgDD = results.Average (r => r.MaxDrawdown);
             decimal avgSharpe = results.Average (r => r.SharpeRatio);
             decimal avgPF = results.Where (r => r.ProfitFactor > 0).DefaultIfEmpty (new BacktestResult () { ProfitFactor = 0 }).Average (r => r.ProfitFactor);
+            decimal pooledPF = PooledProfitFactor (results);
+            decimal avgBuyHold = results.Average (r => r.BuyAndHoldReturn);
+            decimal totalFees = results.Sum (r => r.TotalFees);
+            int totalSkipped = results.Sum (r => r.SkippedMinNotional);
             decimal avgMaxWinStreak = results.Average (r => (decimal)r.MaxWinStreak);
             decimal avgMaxLoseStreak = results.Average (r => (decimal)r.MaxLoseStreak);
             decimal avgTradeBars = results.Average (r => r.AvgTradeBars);
+            // Calmar со знаком: при отрицательной доходности он отрицателен,
+            // а не «положителен» от усреднения модулей, как раньше.
             decimal calmar = avgDD > 0 ? avgReturn / avgDD : 0;
 
             Console.WriteLine ($"  [{label}]");
             Console.WriteLine ($"    Средняя доходность:  {avgReturn,7:F2}%");
+            Console.WriteLine ($"    Средний Buy&Hold:    {avgBuyHold,7:F2}%");
             Console.WriteLine ($"    Средний win rate:    {avgWinRate,5:F1}%");
             Console.WriteLine ($"    Всего сделок:        {totalTrades}");
             Console.WriteLine ($"    Прибыльных:          {totalWins}");
@@ -209,37 +440,89 @@ namespace BacktestRunner
             Console.WriteLine ($"    Средний Sharpe:      {avgSharpe,5:F2}");
             Console.WriteLine ($"    Средний Calmar:      {calmar,5:F2}");
             Console.WriteLine ($"    Средний PF:          {avgPF,5:F2}");
+            Console.WriteLine ($"    Суммарный PF (pooled, по деньгам): {pooledPF,5:F2}");
+            Console.WriteLine ($"    Всего комиссий:      {totalFees:F2}");
+            Console.WriteLine ($"    Пропущено < MIN_NOTIONAL: {totalSkipped}");
             Console.WriteLine ($"    Средний Max Win Streak:  {avgMaxWinStreak:F1}");
             Console.WriteLine ($"    Средний Max Lose Streak: {avgMaxLoseStreak:F1}");
             Console.WriteLine ($"    Средняя длительность:    {avgTradeBars:F1} баров");
             Console.WriteLine ();
         }
 
-        static object PrintAggregatedJson (string label, List<BacktestResult> results)
+        static decimal PooledProfitFactor (List<BacktestResult> results)
         {
-            return new
+            decimal grossProfit = results.Sum (r => r.GrossProfit);
+            decimal grossLoss = results.Sum (r => r.GrossLoss);
+            if (grossLoss > 0m)
             {
-                label,
-                avgReturn = results.Average (r => r.TotalReturn),
-                avgWinRate = results.Average (r => r.WinRate),
-                totalTrades = results.Sum (r => r.TotalTrades),
-                totalWins = results.Sum (r => r.WinningTrades),
-                avgMaxDrawdown = results.Average (r => r.MaxDrawdown),
-                avgSharpe = results.Average (r => r.SharpeRatio),
-                avgCalmar = results.Average (r => r.MaxDrawdown > 0 ? r.TotalReturn / r.MaxDrawdown : 0),
-                avgProfitFactor = results.Where (r => r.ProfitFactor > 0).DefaultIfEmpty (new BacktestResult () { ProfitFactor = 0 }).Average (r => r.ProfitFactor),
-                avgMaxWinStreak = results.Average (r => (decimal)r.MaxWinStreak),
-                avgMaxLoseStreak = results.Average (r => (decimal)r.MaxLoseStreak),
-                avgTradeBars = results.Average (r => r.AvgTradeBars)
+                return grossProfit / grossLoss;
+            }
+            return grossProfit > 0m ? ProfitFactorCapWhenNoLosses : 0m;
+        }
+
+        static Dictionary<string, object> PrintAggregatedJson (string label, List<BacktestResult> results)
+        {
+            decimal avgReturn = results.Average (r => r.TotalReturn);
+            decimal avgDD = results.Average (r => r.MaxDrawdown);
+            return new Dictionary<string, object>
+            {
+                { "label", label },
+                { "avgReturn", avgReturn },
+                { "avgBuyAndHoldReturn", results.Average (r => r.BuyAndHoldReturn) },
+                { "avgWinRate", results.Average (r => r.WinRate) },
+                { "totalTrades", results.Sum (r => r.TotalTrades) },
+                { "totalWins", results.Sum (r => r.WinningTrades) },
+                { "avgMaxDrawdown", avgDD },
+                { "avgSharpe", results.Average (r => r.SharpeRatio) },
+                { "avgCalmar", avgDD > 0m ? avgReturn / avgDD : 0m },
+                { "avgProfitFactor", results.Where (r => r.ProfitFactor > 0).DefaultIfEmpty (new BacktestResult () { ProfitFactor = 0 }).Average (r => r.ProfitFactor) },
+                { "pooledProfitFactor", PooledProfitFactor (results) },
+                { "totalGrossProfit", results.Sum (r => r.GrossProfit) },
+                { "totalGrossLoss", results.Sum (r => r.GrossLoss) },
+                { "totalFees", results.Sum (r => r.TotalFees) },
+                { "totalSkippedMinNotional", results.Sum (r => r.SkippedMinNotional) },
+                { "avgMaxWinStreak", results.Average (r => (decimal)r.MaxWinStreak) },
+                { "avgMaxLoseStreak", results.Average (r => (decimal)r.MaxLoseStreak) },
+                { "avgTradeBars", results.Average (r => r.AvgTradeBars) }
             };
         }
 
-        static Task RunParameterSweep (Dictionary<string, List<Kline>> allData, decimal capital)
+        static Dictionary<string, object> ResultJson (BacktestResult result)
+        {
+            return new Dictionary<string, object>
+            {
+                { "totalReturn", result.TotalReturn },
+                { "buyAndHoldReturn", result.BuyAndHoldReturn },
+                { "finalEquity", result.FinalEquity },
+                { "winRate", result.WinRate },
+                { "totalTrades", result.TotalTrades },
+                { "winningTrades", result.WinningTrades },
+                { "losingTrades", result.LosingTrades },
+                { "maxDrawdown", result.MaxDrawdown },
+                { "sharpeRatio", result.SharpeRatio },
+                { "profitFactor", result.ProfitFactor },
+                { "grossProfit", result.GrossProfit },
+                { "grossLoss", result.GrossLoss },
+                { "totalFees", result.TotalFees },
+                { "skippedMinNotional", result.SkippedMinNotional },
+                { "maxWinStreak", result.MaxWinStreak },
+                { "maxLoseStreak", result.MaxLoseStreak },
+                { "avgTradeBars", result.AvgTradeBars }
+            };
+        }
+
+        static Task RunParameterSweep (Dictionary<string, List<Kline>> allData, decimal capital, BacktestOptions options)
         {
             Console.WriteLine ();
             Console.WriteLine ("════════════════════════════════════════════════════════════════");
             Console.WriteLine ("  ПОДБОР ОПТИМАЛЬНЫХ ПОРОГОВ (parameter sweep)");
             Console.WriteLine ("════════════════════════════════════════════════════════════════");
+            Console.WriteLine ("  ⚠️ Подбор идёт на тех же данных, на которых оценивается результат:");
+            Console.WriteLine ("     это НЕ out-of-sample проверка, «оптимум» легко является переоптимизацией.");
+            if (!options.UseValidator || !options.UseAdaptive)
+            {
+                Console.WriteLine ("  ⚠️ Часть эшелонов выключена флагами ablation — соответствующие пороги sweep не влияют на результат.");
+            }
             Console.WriteLine ();
 
             decimal bestScore = -999999;
@@ -255,40 +538,59 @@ namespace BacktestRunner
             int[] rsiHighBounds = new int[] { 80, 82 };
 
             foreach (decimal volT in volThresholds)
-            foreach (decimal atrT in atrThresholds)
-            foreach (decimal slM in slMultipliers)
-            foreach (decimal perM in periodMultipliers)
-            foreach (int rsiL in rsiLowBounds)
-            foreach (int rsiH in rsiHighBounds)
             {
-                totalCombos++;
-                List<BacktestResult> results = new List<BacktestResult> ();
-
-                foreach (KeyValuePair<string, List<Kline>> kvp in allData)
+                foreach (decimal atrT in atrThresholds)
                 {
-                    BacktestResult r = RunCalibratedBacktest (kvp.Value, volT, atrT, slM, perM, rsiL, rsiH, capital);
-                    results.Add (r);
-                }
+                    foreach (decimal slM in slMultipliers)
+                    {
+                        foreach (decimal perM in periodMultipliers)
+                        {
+                            foreach (int rsiL in rsiLowBounds)
+                            {
+                                foreach (int rsiH in rsiHighBounds)
+                                {
+                                    totalCombos++;
+                                    ValidatorThresholds thresholds = new ValidatorThresholds
+                                    {
+                                        VolumeRatio = volT,
+                                        AtrFraction = atrT,
+                                        AdaptiveSlMultiplier = slM,
+                                        AdaptivePeriodMultiplier = perM,
+                                        RsiLow = rsiL,
+                                        RsiHigh = rsiH
+                                    };
+                                    List<BacktestResult> results = new List<BacktestResult> ();
 
-                decimal avgReturn = results.Average (r => r.TotalReturn);
-                decimal avgDD = results.Average (r => r.MaxDrawdown);
-                int totalTrades = results.Sum (r => r.TotalTrades);
+                                    foreach (KeyValuePair<string, List<Kline>> kvp in allData)
+                                    {
+                                        BacktestResult r = RunCalibratedBacktest (kvp.Value, capital, options, thresholds);
+                                        results.Add (r);
+                                    }
 
-                decimal score = avgReturn - 0.5m * avgDD;
-                if (totalTrades >= 30)
-                {
-                    score += 1m;
-                }
+                                    decimal avgReturn = results.Average (r => r.TotalReturn);
+                                    decimal avgDD = results.Average (r => r.MaxDrawdown);
+                                    int totalTrades = results.Sum (r => r.TotalTrades);
 
-                if (score > bestScore && totalTrades >= 20)
-                {
-                    bestScore = score;
-                    bestVolThresh = volT;
-                    bestAtrThresh = atrT;
-                    bestSlMult = slM;
-                    bestPeriodMult = perM;
-                    bestRsiLow = rsiL;
-                    bestRsiHigh = rsiH;
+                                    decimal score = avgReturn - 0.5m * avgDD;
+                                    if (totalTrades >= 30)
+                                    {
+                                        score += 1m;
+                                    }
+
+                                    if (score > bestScore && totalTrades >= 20)
+                                    {
+                                        bestScore = score;
+                                        bestVolThresh = volT;
+                                        bestAtrThresh = atrT;
+                                        bestSlMult = slM;
+                                        bestPeriodMult = perM;
+                                        bestRsiLow = rsiL;
+                                        bestRsiHigh = rsiH;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -304,231 +606,25 @@ namespace BacktestRunner
             Console.WriteLine ();
 
             Console.WriteLine ("  Результаты с оптимальными порогами:");
+            ValidatorThresholds bestThresholds = new ValidatorThresholds
+            {
+                VolumeRatio = bestVolThresh,
+                AtrFraction = bestAtrThresh,
+                AdaptiveSlMultiplier = bestSlMult,
+                AdaptivePeriodMultiplier = bestPeriodMult,
+                RsiLow = bestRsiLow,
+                RsiHigh = bestRsiHigh
+            };
             List<BacktestResult> optResults = new List<BacktestResult> ();
             foreach (KeyValuePair<string, List<Kline>> kvp in allData)
             {
-                BacktestResult r = RunCalibratedBacktest (kvp.Value, bestVolThresh, bestAtrThresh, bestSlMult, bestPeriodMult, bestRsiLow, bestRsiHigh, capital);
+                BacktestResult r = RunCalibratedBacktest (kvp.Value, capital, options, bestThresholds);
                 optResults.Add (r);
-                Console.WriteLine ($"    {kvp.Key}: доходность={r.TotalReturn,7:F2}%  winRate={r.WinRate,5:F1}%  сделок={r.TotalTrades,3}  maxDD={r.MaxDrawdown,5:F2}%  maxWinStreak={r.MaxWinStreak}  maxLoseStreak={r.MaxLoseStreak}  avgBars={r.AvgTradeBars:F1}");
+                Console.WriteLine ($"    {kvp.Key}: доходность={r.TotalReturn,7:F2}%  winRate={r.WinRate,5:F1}%  сделок={r.TotalTrades,3}  maxDD={r.MaxDrawdown,5:F2}%  PF={r.ProfitFactor,5:F2}  maxWinStreak={r.MaxWinStreak}  maxLoseStreak={r.MaxLoseStreak}  avgBars={r.AvgTradeBars:F1}");
             }
             Console.WriteLine ();
             PrintAggregated ("Оптимальная конфигурация", optResults);
             return Task.CompletedTask;
-        }
-
-        static BacktestResult RunCalibratedBacktest (
-            List<Kline> klines, decimal volThresh, decimal atrThresh,
-            decimal slMult, decimal periodMult, int rsiLow, int rsiHigh,
-            decimal capital, decimal commission = 0.0004m)
-        {
-            List<decimal> closes = klines.Select (k => k.Close).ToList ();
-            List<decimal> highs = klines.Select (k => k.High).ToList ();
-            List<decimal> lows = klines.Select (k => k.Low).ToList ();
-            List<decimal> volumes = klines.Select (k => k.Volume).ToList ();
-
-            int fastPeriod = 9, slowPeriod = 21, rsiPeriod = 14;
-            decimal stopLoss = 0.02m, takeProfit = 0.04m;
-
-            List<decimal> fastSma = CalcSMA (closes, fastPeriod);
-            List<decimal> slowSma = CalcSMA (closes, slowPeriod);
-            List<decimal> rsi = CalcRSI (closes, rsiPeriod);
-            List<decimal> atrList = CalcATR (highs, lows, closes, 14);
-            (List<decimal> upper, List<decimal> lower) bb = CalcBollingerBands (closes, 20);
-            List<decimal> macd = CalcMACD (closes);
-            List<decimal> lsma = CalcLSMA (closes, 20);
-
-            decimal capitalStart = capital;
-            decimal position = 0, entryPrice = 0, peakCapital = capital, maxDrawdown = 0;
-            int winning = 0, losing = 0;
-            int tradeBars = 0;
-            int totalTradeBars = 0;
-            int currentWinStreak = 0, currentLoseStreak = 0;
-            int maxWinStreak = 0, maxLoseStreak = 0;
-            List<decimal> equityCurve = new List<decimal> { capital };
-
-            int startIdx = slowPeriod + 10;
-
-            for (int i = startIdx; i < closes.Count; i++)
-            {
-                decimal price = closes[i];
-                bool buySignal = false, sellSignal = false;
-
-                int effectiveFast = fastPeriod;
-                int effectiveSlow = slowPeriod;
-                decimal adaptiveSl = stopLoss;
-                decimal adaptiveTp = takeProfit;
-
-                if (i >= 100)
-                {
-                    List<decimal> recentAtr = atrList.Skip (Math.Max (0, i - 100)).Take (100).Where (v => v > 0).ToList ();
-                    List<decimal> olderAtr = atrList.Skip (Math.Max (0, i - 200)).Take (Math.Max (0, Math.Min (100, i - 100))).Where (v => v > 0).ToList ();
-
-                    if (recentAtr.Count > 10 && olderAtr.Count > 10)
-                    {
-                        decimal atrRatio = olderAtr.Average () > 0 ? recentAtr.Last () / olderAtr.Average () : 1m;
-                        decimal af = Math.Clamp (MapRange (atrRatio, 0.5m, 2.0m, 0.7m, 1.5m), 0.5m, 1.5m);
-                        effectiveFast = Math.Max (3, (int)Math.Round (fastPeriod * (1m + (af - 1m) * periodMult)));
-                        effectiveSlow = Math.Max (effectiveFast + 3, (int)Math.Round (slowPeriod * (1m + (af - 1m) * periodMult)));
-                        adaptiveSl = stopLoss * (1m + (af - 1m) * slMult);
-                        adaptiveTp = takeProfit * (1m + (af - 1m) * slMult);
-
-                        if (effectiveFast != fastPeriod || effectiveSlow != slowPeriod)
-                        {
-                            List<decimal> aF = CalcSMA (closes, effectiveFast);
-                            List<decimal> aS = CalcSMA (closes, effectiveSlow);
-                            if (aF[i] > 0 && aS[i] > 0)
-                            {
-                                fastSma[i] = aF[i];
-                                slowSma[i] = aS[i];
-                            }
-                        }
-                    }
-                }
-
-                if (i > 0 && fastSma[i] > 0 && slowSma[i] > 0)
-                {
-                    bool crossUp = fastSma[i - 1] <= slowSma[i - 1] && fastSma[i] > slowSma[i];
-                    bool crossDown = fastSma[i - 1] >= slowSma[i - 1] && fastSma[i] < slowSma[i];
-                    if (crossUp)
-                    {
-                        bool c = rsi[i] < 40 || price <= bb.lower[i] || (macd[i] > 0 && macd[i] > macd[Math.Max (0, i - 1)]);
-                        if (c)
-                        {
-                            buySignal = true;
-                        }
-                    }
-                    if (crossDown)
-                    {
-                        bool c = rsi[i] > 60 || price >= bb.upper[i] || (macd[i] < 0 && macd[i] < macd[Math.Max (0, i - 1)]);
-                        if (c)
-                        {
-                            sellSignal = true;
-                        }
-                    }
-                }
-
-                if (lsma[i] > 0 && i > 1)
-                {
-                    bool up = closes[i] > lsma[i] && lsma[i] > lsma[i - 1];
-                    bool down = closes[i] < lsma[i] && lsma[i] < lsma[i - 1];
-                    if (buySignal && down)
-                    {
-                        buySignal = false;
-                    }
-                    if (sellSignal && up)
-                    {
-                        sellSignal = false;
-                    }
-                }
-
-                decimal avgVol20 = volumes.Skip (Math.Max (0, i - 20)).Take (20).Average ();
-                decimal volR = avgVol20 > 0 ? volumes[i] / avgVol20 : 1m;
-                decimal atrP = closes[i] > 0 && atrList[i] > 0 ? atrList[i] / closes[i] : 0;
-                bool risk = volR > volThresh || atrP > atrThresh || rsi[i] > rsiHigh || rsi[i] < rsiLow;
-                if (risk)
-                {
-                    buySignal = false;
-                    sellSignal = false;
-                }
-
-                if (position == 0 && buySignal)
-                {
-                    decimal cost = capital * commission;
-                    capital -= cost;
-                    position = capital / price;
-                    capital = 0;
-                    entryPrice = price;
-                    tradeBars = 0;
-                }
-                else if (position > 0)
-                {
-                    tradeBars++;
-                    decimal sl = entryPrice * (1 - adaptiveSl);
-                    decimal tp = entryPrice * (1 + adaptiveTp);
-                    if (sellSignal || price <= sl || price >= tp)
-                    {
-                        capital = position * price;
-                        decimal cost = capital * commission;
-                        capital -= cost;
-                        position = 0;
-
-                        totalTradeBars += tradeBars;
-
-                        decimal pnl = (price - entryPrice) / entryPrice;
-                        if (pnl > 0)
-                        {
-                            winning++;
-                            currentWinStreak++;
-                            currentLoseStreak = 0;
-                            if (currentWinStreak > maxWinStreak)
-                            {
-                                maxWinStreak = currentWinStreak;
-                            }
-                        }
-                        else
-                        {
-                            losing++;
-                            currentLoseStreak++;
-                            currentWinStreak = 0;
-                            if (currentLoseStreak > maxLoseStreak)
-                            {
-                                maxLoseStreak = currentLoseStreak;
-                            }
-                        }
-                        if (capital > peakCapital)
-                        {
-                            peakCapital = capital;
-                        }
-                        decimal dd = (peakCapital - capital) / peakCapital * 100;
-                        if (dd > maxDrawdown)
-                        {
-                            maxDrawdown = dd;
-                        }
-                    }
-                }
-
-                equityCurve.Add (position > 0 ? position * price : capital);
-            }
-
-            if (position > 0)
-            {
-                capital = position * closes.Last ();
-            }
-            decimal totalReturn = (capital - capitalStart) / capitalStart * 100;
-            int totalTrades = winning + losing;
-            decimal winRate = totalTrades > 0 ? (decimal)winning / totalTrades * 100 : 0;
-            decimal pf = losing > 0 && winning > 0 ? (decimal)winning / losing : 0;
-
-            decimal sharpe = 0;
-            if (equityCurve.Count > 1)
-            {
-                List<decimal> rets = new List<decimal> ();
-                for (int j = 1; j < equityCurve.Count; j++)
-                {
-                    if (equityCurve[j - 1] > 0)
-                    {
-                        rets.Add ((equityCurve[j] - equityCurve[j - 1]) / equityCurve[j - 1]);
-                    }
-                }
-                if (rets.Count > 0)
-                {
-                    decimal avg = rets.Average ();
-                    decimal std = StdDev (rets);
-                    sharpe = std > 0 ? avg / std * (decimal)Math.Sqrt (252) : 0;
-                }
-            }
-
-            decimal avgTradeBars = totalTrades > 0 ? (decimal)totalTradeBars / totalTrades : 0;
-
-            return new BacktestResult
-            {
-                TotalReturn = totalReturn, WinRate = winRate, TotalTrades = totalTrades,
-                WinningTrades = winning, LosingTrades = losing, MaxDrawdown = maxDrawdown,
-                SharpeRatio = sharpe, ProfitFactor = pf,
-                EquityCurve = equityCurve,
-                MaxWinStreak = maxWinStreak, MaxLoseStreak = maxLoseStreak,
-                AvgTradeBars = avgTradeBars
-            };
         }
 
         // ═══════════════════════════════════════════════════
@@ -539,39 +635,46 @@ namespace BacktestRunner
         {
             List<Kline> klines = new List<Kline> ();
             long endTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds ();
+            // Одна лишняя свеча: последняя ещё формируется и будет отброшена ниже.
+            int fetchLimit = limit + 1;
 
-            while (klines.Count < limit)
+            while (klines.Count < fetchLimit)
             {
-                int batchSize = Math.Min (1000, limit - klines.Count);
-                string url = $"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={batchSize}";
-                if (klines.Count > 0)
-                {
-                    url += $"&endTime={endTime}";
-                }
+                int batchSize = Math.Min (1000, fetchLimit - klines.Count);
+                // Публичные свечи без ключей: data-api.binance.vision — официальный
+                // публичный хост Binance, не отдаёт 451 по географии как api.binance.com.
+                string url = $"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={interval}&limit={batchSize}&endTime={endTime}";
 
                 try
                 {
                     string json = await Http.GetStringAsync (url);
-                    List<List<JsonElement>> arr = JsonSerializer.Deserialize<List<List<JsonElement>>> (json);
-                    if (arr == null || arr.Count == 0)
+                    List<List<JsonElement>> arr = JsonSerializer.Deserialize<List<List<JsonElement>>> (json)
+                        ?? new List<List<JsonElement>> ();
+                    if (arr.Count == 0)
                     {
                         break;
                     }
 
+                    List<Kline> batch = new List<Kline> ();
                     foreach (List<JsonElement> candle in arr)
                     {
-                        klines.Add (new Kline
+                        batch.Add (new Kline
                         {
-                            OpenTime = DateTimeOffset.FromUnixTimeMilliseconds (candle[0].GetInt64 ()).DateTime,
-                            Open = decimal.Parse (candle[1].GetString (), CultureInfo.InvariantCulture),
-                            High = decimal.Parse (candle[2].GetString (), CultureInfo.InvariantCulture),
-                            Low = decimal.Parse (candle[3].GetString (), CultureInfo.InvariantCulture),
-                            Close = decimal.Parse (candle[4].GetString (), CultureInfo.InvariantCulture),
-                            Volume = decimal.Parse (candle[5].GetString (), CultureInfo.InvariantCulture)
+                            OpenTime = DateTimeOffset.FromUnixTimeMilliseconds (candle[0].GetInt64 ()).UtcDateTime,
+                            Open = decimal.Parse (candle[1].GetString () ?? "0", CultureInfo.InvariantCulture),
+                            High = decimal.Parse (candle[2].GetString () ?? "0", CultureInfo.InvariantCulture),
+                            Low = decimal.Parse (candle[3].GetString () ?? "0", CultureInfo.InvariantCulture),
+                            Close = decimal.Parse (candle[4].GetString () ?? "0", CultureInfo.InvariantCulture),
+                            Volume = decimal.Parse (candle[5].GetString () ?? "0", CultureInfo.InvariantCulture)
                         });
                     }
 
-                    endTime = new DateTimeOffset (klines.Last ().OpenTime.AddHours (-1)).ToUnixTimeMilliseconds ();
+                    klines.AddRange (batch);
+                    // Следующий батч — строго раньше первой свечи этого батча.
+                    // Раньше endTime считался от последней свечи, батчи перекрывались,
+                    // а Reverse() ломал порядок: данные были с дублями и не по времени.
+                    long firstOpenMs = new DateTimeOffset (batch[0].OpenTime, TimeSpan.Zero).ToUnixTimeMilliseconds ();
+                    endTime = firstOpenMs - 1;
                     await Task.Delay (200);
                 }
                 catch (Exception ex)
@@ -581,258 +684,349 @@ namespace BacktestRunner
                 }
             }
 
-            klines.Reverse ();
-            return klines;
+            // Сортировка по времени и удаление дублей на границах батчей.
+            klines.Sort ((Kline a, Kline b) => a.OpenTime.CompareTo (b.OpenTime));
+            List<Kline> deduped = new List<Kline> ();
+            foreach (Kline kline in klines)
+            {
+                if (deduped.Count == 0 || deduped[deduped.Count - 1].OpenTime != kline.OpenTime)
+                {
+                    deduped.Add (kline);
+                }
+            }
+
+            // Последняя свеча ещё формируется: сигнал по ней был бы по незакрытой свече.
+            TimeSpan duration = IntervalDuration (interval);
+            if (duration > TimeSpan.Zero)
+            {
+                DateTime nowUtc = DateTime.UtcNow;
+                deduped.RemoveAll ((Kline k) => k.OpenTime + duration > nowUtc);
+            }
+
+            if (deduped.Count > limit)
+            {
+                deduped.RemoveRange (0, deduped.Count - limit);
+            }
+            return deduped;
+        }
+
+        static TimeSpan IntervalDuration (string interval)
+        {
+            if (string.IsNullOrEmpty (interval) || interval.Length < 2)
+            {
+                return TimeSpan.Zero;
+            }
+            char unit = interval[interval.Length - 1];
+            if (!int.TryParse (interval.Substring (0, interval.Length - 1), out int amount) || amount <= 0)
+            {
+                return TimeSpan.Zero;
+            }
+            switch (unit)
+            {
+                case 'm':
+                    return TimeSpan.FromMinutes (amount);
+                case 'h':
+                    return TimeSpan.FromHours (amount);
+                case 'd':
+                    return TimeSpan.FromDays (amount);
+                case 'w':
+                    return TimeSpan.FromDays (amount * 7);
+                default:
+                    return TimeSpan.Zero;
+            }
+        }
+
+        // Баров в году для годовизации Sharpe: для 1h это 8760 (365*24),
+        // а не 252 торговых дня, как было раньше.
+        static decimal BarsPerYear (string interval)
+        {
+            TimeSpan duration = IntervalDuration (interval);
+            if (duration <= TimeSpan.Zero)
+            {
+                return 8760m;
+            }
+            return 8760m / (decimal)duration.TotalHours;
         }
 
         // ═══════════════════════════════════════════════════
-        //  БАЗОВАЯ СТРАТЕГИЯ (SMA crossover + RSI)
+        //  ВАРИАНТЫ СТРАТЕГИИ (все идут через один честный движок)
         // ═══════════════════════════════════════════════════
 
-        static BacktestResult RunBasicSmaStrategy (List<Kline> klines, decimal capital)
+        static BacktestResult RunBasicSmaStrategy (List<Kline> klines, decimal capital, BacktestOptions options)
         {
-            return RunBacktest (klines, fastPeriod: 9, slowPeriod: 21, rsiPeriod: 14,
-                stopLoss: 0.02m, takeProfit: 0.04m, useAdaptive: false, useLsma: false, useValidator: false, capital: capital);
+            return RunBacktest (klines, capital, options, SignalVariant.Basic, new ValidatorThresholds ());
+        }
+
+        static BacktestResult RunEnhancedStrategy (List<Kline> klines, decimal capital, BacktestOptions options)
+        {
+            return RunBacktest (klines, capital, options, SignalVariant.Enhanced, new ValidatorThresholds ());
+        }
+
+        static BacktestResult RunAllSignalsStrategy (List<Kline> klines, decimal capital, BacktestOptions options)
+        {
+            return RunBacktest (klines, capital, options, SignalVariant.AllSignals, new ValidatorThresholds ());
+        }
+
+        static BacktestResult RunCalibratedBacktest (List<Kline> klines, decimal capital, BacktestOptions options, ValidatorThresholds thresholds)
+        {
+            return RunBacktest (klines, capital, options, SignalVariant.Calibrated, thresholds);
+        }
+
+        enum SignalVariant
+        {
+            Basic,
+            Enhanced,
+            AllSignals,
+            Calibrated
+        }
+
+        class BacktestOptions
+        {
+            public decimal CommissionRate { get; set; } = SpotTakerCommissionRate;
+            public decimal SlippageRate { get; set; } = DefaultSlippageRate;
+            public decimal RiskFraction { get; set; } = DefaultRiskFraction;
+            public decimal MaxNotionalFraction { get; set; } = DefaultMaxNotionalFraction;
+            public decimal MinNotional { get; set; } = DefaultMinNotional;
+            public int FastSmaPeriod { get; set; } = DefaultFastSmaPeriod;
+            public int SlowSmaPeriod { get; set; } = DefaultSlowSmaPeriod;
+            public decimal StopLossFraction { get; set; } = DefaultStopLossFraction;
+            public decimal TakeProfitFraction { get; set; } = DefaultTakeProfitFraction;
+            // Ablation эшелонов. NewsRequested ни на что не влияет: NewsSentinel
+            // в бэктесте не эмулируется (нет исторических новостей).
+            public bool UseAdaptive { get; set; } = true;
+            public bool UseValidator { get; set; } = true;
+            public bool UseLsma { get; set; } = true;
+            public bool NewsRequested { get; set; } = true;
+            public decimal BarsPerYear { get; set; } = 8760m;
+        }
+
+        // Пороги по умолчанию = TradingSettings: ValidatorVolumeThreshold=8,
+        // ValidatorAtrThreshold=0.15, ValidatorRsiLow/High=20/80,
+        // AdaptiveSlMultiplier=0.4, AdaptivePeriodMultiplier=0.3.
+        class ValidatorThresholds
+        {
+            public decimal VolumeRatio { get; set; } = 8m;
+            public decimal AtrFraction { get; set; } = 0.15m;
+            public int RsiLow { get; set; } = 20;
+            public int RsiHigh { get; set; } = 80;
+            public decimal AdaptiveSlMultiplier { get; set; } = 0.4m;
+            public decimal AdaptivePeriodMultiplier { get; set; } = 0.3m;
+        }
+
+        class SignalSet
+        {
+            public bool[] Buy { get; set; } = new bool[0];
+            public bool[] Sell { get; set; } = new bool[0];
+            // SL/TP долей цены входа, зафиксированные на сигнальной свече
+            // (для Adaptive зависят от волатильности в момент сигнала).
+            public decimal[] StopLossFraction { get; set; } = new decimal[0];
+            public decimal[] TakeProfitFraction { get; set; } = new decimal[0];
+        }
+
+        // Учёт одной открытой позиции и статистики сделок в деньгах.
+        class TradeLedger
+        {
+            private readonly decimal commissionRate;
+            private readonly decimal slippageRate;
+
+            public TradeLedger (decimal capital, decimal commissionRate, decimal slippageRate)
+            {
+                Cash = capital;
+                this.commissionRate = commissionRate;
+                this.slippageRate = slippageRate;
+            }
+
+            public decimal Cash { get; private set; }
+            public decimal Quantity { get; private set; }
+            public decimal EntryPrice { get; private set; }
+            public decimal StopPrice { get; private set; }
+            public decimal TakePrice { get; private set; }
+            public int EntryIndex { get; private set; }
+            public int Winning { get; private set; }
+            public int Losing { get; private set; }
+            public int TotalTradeBars { get; private set; }
+            public int MaxWinStreak { get; private set; }
+            public int MaxLoseStreak { get; private set; }
+            public decimal GrossProfit { get; private set; }
+            public decimal GrossLoss { get; private set; }
+            public decimal TotalFees { get; private set; }
+            public int SkippedMinNotional { get; private set; }
+            private decimal entryCostTotal;
+            private int currentWinStreak;
+            private int currentLoseStreak;
+
+            public bool IsOpen
+            {
+                get { return Quantity > 0m; }
+            }
+
+            // Вход по open свечи исполнения с проскальзыванием вверх.
+            // Сайзинг: нотионал = (баланс * риск%) / дистанция стопа,
+            // кап нотионала долей баланса; ниже MIN_NOTIONAL — пропуск.
+            public void TryOpen (decimal openPrice, decimal stopLossFraction, decimal takeProfitFraction, int candleIndex, BacktestOptions options)
+            {
+                if (IsOpen || openPrice <= 0m || stopLossFraction <= 0m || Cash <= 0m)
+                {
+                    return;
+                }
+                decimal entryExecPrice = openPrice * (1m + slippageRate);
+                decimal riskBudget = Cash * options.RiskFraction;
+                decimal notional = riskBudget / stopLossFraction;
+                decimal notionalCap = Cash * options.MaxNotionalFraction;
+                if (notional > notionalCap)
+                {
+                    notional = notionalCap;
+                }
+                // Нотионал плюс комиссия входа не должны превышать наличные.
+                decimal affordableNotional = Cash / (1m + commissionRate);
+                if (notional > affordableNotional)
+                {
+                    notional = affordableNotional;
+                }
+                if (notional < options.MinNotional)
+                {
+                    SkippedMinNotional++;
+                    return;
+                }
+                decimal fee = notional * commissionRate;
+                Cash -= notional + fee;
+                TotalFees += fee;
+                Quantity = notional / entryExecPrice;
+                EntryPrice = entryExecPrice;
+                entryCostTotal = notional + fee;
+                StopPrice = entryExecPrice * (1m - stopLossFraction);
+                TakePrice = entryExecPrice * (1m + takeProfitFraction);
+                EntryIndex = candleIndex;
+            }
+
+            // Выход по базовой цене (open при сигнале/гэпе, цена стопа/тейка
+            // внутри свечи, close в конце данных) с проскальзыванием вниз
+            // и комиссией. PnL считается в деньгах с учётом обеих комиссий.
+            public void CloseAt (decimal basePrice, int candleIndex)
+            {
+                if (!IsOpen)
+                {
+                    return;
+                }
+                decimal exitExecPrice = basePrice * (1m - slippageRate);
+                decimal proceeds = Quantity * exitExecPrice;
+                decimal fee = proceeds * commissionRate;
+                Cash += proceeds - fee;
+                TotalFees += fee;
+                decimal pnl = (proceeds - fee) - entryCostTotal;
+                TotalTradeBars += candleIndex - EntryIndex;
+                if (pnl > 0m)
+                {
+                    Winning++;
+                    GrossProfit += pnl;
+                    currentWinStreak++;
+                    currentLoseStreak = 0;
+                    if (currentWinStreak > MaxWinStreak)
+                    {
+                        MaxWinStreak = currentWinStreak;
+                    }
+                }
+                else
+                {
+                    Losing++;
+                    GrossLoss += -pnl;
+                    currentLoseStreak++;
+                    currentWinStreak = 0;
+                    if (currentLoseStreak > MaxLoseStreak)
+                    {
+                        MaxLoseStreak = currentLoseStreak;
+                    }
+                }
+                Quantity = 0m;
+                EntryPrice = 0m;
+                entryCostTotal = 0m;
+            }
         }
 
         // ═══════════════════════════════════════════════════
-        //  УЛУЧШЕННАЯ СТРАТЕГИЯ (LSMA + Adaptive + Validator)
+        //  ГЕНЕРАЦИЯ СИГНАЛОВ (только по закрытым свечам)
         // ═══════════════════════════════════════════════════
 
-        static BacktestResult RunEnhancedStrategy (List<Kline> klines, decimal capital)
+        static List<decimal> GetCachedSma (Dictionary<int, List<decimal>> cache, List<decimal> closes, int period)
         {
-            return RunBacktest (klines, fastPeriod: 9, slowPeriod: 21, rsiPeriod: 14,
-                stopLoss: 0.02m, takeProfit: 0.04m, useAdaptive: true, useLsma: true, useValidator: true, capital: capital);
+            if (!cache.TryGetValue (period, out List<decimal> sma))
+            {
+                sma = CalcSMA (closes, period);
+                cache[period] = sma;
+            }
+            return sma;
         }
 
-        // ═══════════════════════════════════════════════════
-        //  СТРАТЕГИЯ "ВСЕ СИГНАЛЫ" (RSI + MACD + BB + SMA)
-        // ═══════════════════════════════════════════════════
-
-        static BacktestResult RunAllSignalsStrategy (List<Kline> klines, decimal capital)
+        static SignalSet GenerateSignals (List<Kline> klines, BacktestOptions options, SignalVariant variant, ValidatorThresholds thresholds)
         {
+            int count = klines.Count;
             List<decimal> closes = klines.Select (k => k.Close).ToList ();
             List<decimal> highs = klines.Select (k => k.High).ToList ();
             List<decimal> lows = klines.Select (k => k.Low).ToList ();
             List<decimal> volumes = klines.Select (k => k.Volume).ToList ();
 
-            int fastPeriod = 9, slowPeriod = 21, rsiPeriod = 14;
-            decimal stopLoss = 0.02m, takeProfit = 0.04m;
-            decimal commission = 0.0004m;
+            bool useAdaptive = (variant == SignalVariant.Enhanced || variant == SignalVariant.Calibrated) && options.UseAdaptive;
+            bool useValidator = (variant == SignalVariant.Enhanced || variant == SignalVariant.Calibrated) && options.UseValidator;
+            bool useLsma = variant != SignalVariant.Basic && options.UseLsma;
 
-            List<decimal> fastSma = CalcSMA (closes, fastPeriod);
-            List<decimal> slowSma = CalcSMA (closes, slowPeriod);
-            List<decimal> rsi = CalcRSI (closes, rsiPeriod);
+            List<decimal> rsi = CalcRSI (closes, 14);
             List<decimal> atrList = CalcATR (highs, lows, closes, 14);
             (List<decimal> upper, List<decimal> lower) bb = CalcBollingerBands (closes, 20);
             List<decimal> macd = CalcMACD (closes);
-            List<decimal> lsma = CalcLSMA (closes, 20);
+            List<decimal> lsma = useLsma ? CalcLSMA (closes, 20) : new List<decimal> ();
 
-            decimal capitalStart = capital;
-            decimal position = 0, entryPrice = 0, peakCapital = capital, maxDrawdown = 0;
-            int winning = 0, losing = 0, tradeBars = 0, totalTradeBars = 0;
-            int currentWinStreak = 0, currentLoseStreak = 0;
-            int maxWinStreak = 0, maxLoseStreak = 0;
-            List<decimal> equityCurve = new List<decimal> { capital };
+            // Значения SMA на каждой свече; Adaptive меняет эффективные периоды
+            // от волатильности. Раньше адаптивный SMA пересчитывался целиком на
+            // каждой свече и мутировал общий массив — теперь кэш по периоду.
+            Dictionary<int, List<decimal>> smaCache = new Dictionary<int, List<decimal>> ();
+            List<decimal> fastValue = GetCachedSma (smaCache, closes, options.FastSmaPeriod);
+            List<decimal> slowValue = GetCachedSma (smaCache, closes, options.SlowSmaPeriod);
+            decimal[] fastAt = fastValue.ToArray ();
+            decimal[] slowAt = slowValue.ToArray ();
 
-            int startIdx = slowPeriod + 10;
-
-            for (int i = startIdx; i < closes.Count; i++)
+            SignalSet signals = new SignalSet
             {
-                decimal price = closes[i];
-                bool buySignal = false, sellSignal = false;
-
-                // 1. SMA crossover
-                if (i > 0 && fastSma[i] > 0 && slowSma[i] > 0)
-                {
-                    if (fastSma[i - 1] <= slowSma[i - 1] && fastSma[i] > slowSma[i])
-                    {
-                        bool c = rsi[i] < 40 || price <= bb.lower[i] || (macd[i] > 0 && macd[i] > macd[Math.Max (0, i - 1)]);
-                        if (c) buySignal = true;
-                    }
-                    if (fastSma[i - 1] >= slowSma[i - 1] && fastSma[i] < slowSma[i])
-                    {
-                        bool c = rsi[i] > 60 || price >= bb.upper[i] || (macd[i] < 0 && macd[i] < macd[Math.Max (0, i - 1)]);
-                        if (c) sellSignal = true;
-                    }
-                }
-
-                // 2. RSI extreme + LSMA trend
-                if (!buySignal && !sellSignal && lsma[i] > 0 && i > 1)
-                {
-                    if (rsi[i] < 30 && price > lsma[i]) buySignal = true;
-                    else if (rsi[i] > 70 && price < lsma[i]) sellSignal = true;
-                }
-
-                // 3. MACD histogram reversal
-                if (!buySignal && !sellSignal && i > 0)
-                {
-                    decimal prevMacd = macd[Math.Max (0, i - 1)];
-                    if (macd[i] > 0 && prevMacd <= 0 && rsi[i] < 45) buySignal = true;
-                    else if (macd[i] < 0 && prevMacd >= 0 && rsi[i] > 55) sellSignal = true;
-                }
-
-                // 4. BB bounce
-                if (!buySignal && !sellSignal && bb.lower[i] > 0 && bb.upper[i] > 0)
-                {
-                    if (price <= bb.lower[i] * 1.002m && rsi[i] < 35) buySignal = true;
-                    else if (price >= bb.upper[i] * 0.998m && rsi[i] > 65) sellSignal = true;
-                }
-
-                // LSMA filter
-                if (lsma[i] > 0 && i > 1)
-                {
-                    if (buySignal && closes[i] < lsma[i] && lsma[i] < lsma[i - 1]) buySignal = false;
-                    if (sellSignal && closes[i] > lsma[i] && lsma[i] > lsma[i - 1]) sellSignal = false;
-                }
-
-                if (position == 0 && buySignal)
-                {
-                    decimal cost = capital * commission;
-                    capital -= cost;
-                    position = capital / price;
-                    capital = 0;
-                    entryPrice = price;
-                    tradeBars = 0;
-                }
-                else if (position > 0)
-                {
-                    tradeBars++;
-                    decimal sl = entryPrice * (1 - stopLoss);
-                    decimal tp = entryPrice * (1 + takeProfit);
-
-                    if (sellSignal || price <= sl || price >= tp)
-                    {
-                        capital = position * price;
-                        decimal cost = capital * commission;
-                        capital -= cost;
-                        position = 0;
-                        totalTradeBars += tradeBars;
-
-                        decimal pnl = (price - entryPrice) / entryPrice;
-                        if (pnl > 0) { winning++; currentWinStreak++; currentLoseStreak = 0; if (currentWinStreak > maxWinStreak) maxWinStreak = currentWinStreak; }
-                        else { losing++; currentLoseStreak++; currentWinStreak = 0; if (currentLoseStreak > maxLoseStreak) maxLoseStreak = currentLoseStreak; }
-
-                        if (capital > peakCapital) peakCapital = capital;
-                        decimal dd = (peakCapital - capital) / peakCapital * 100;
-                        if (dd > maxDrawdown) maxDrawdown = dd;
-                    }
-                }
-
-                equityCurve.Add (position > 0 ? position * price : capital);
-            }
-
-            if (position > 0) capital = position * closes.Last ();
-            decimal totalReturn = (capital - capitalStart) / capitalStart * 100;
-            int totalTrades = winning + losing;
-            decimal winRate = totalTrades > 0 ? (decimal)winning / totalTrades * 100 : 0;
-            decimal profitFactor = losing > 0 && winning > 0 ? (decimal)winning / losing : 0;
-
-            decimal sharpe = 0;
-            if (equityCurve.Count > 1)
-            {
-                List<decimal> rets = new List<decimal> ();
-                for (int j = 1; j < equityCurve.Count; j++)
-                    if (equityCurve[j - 1] > 0) rets.Add ((equityCurve[j] - equityCurve[j - 1]) / equityCurve[j - 1]);
-                if (rets.Count > 0) { decimal avg = rets.Average (); decimal std = StdDev (rets); sharpe = std > 0 ? avg / std * (decimal)Math.Sqrt (252) : 0; }
-            }
-
-            return new BacktestResult
-            {
-                TotalReturn = totalReturn, WinRate = winRate, TotalTrades = totalTrades,
-                WinningTrades = winning, LosingTrades = losing, MaxDrawdown = maxDrawdown,
-                SharpeRatio = sharpe, ProfitFactor = profitFactor,
-                EquityCurve = equityCurve,
-                MaxWinStreak = maxWinStreak, MaxLoseStreak = maxLoseStreak,
-                AvgTradeBars = totalTrades > 0 ? (decimal)totalTradeBars / totalTrades : 0
+                Buy = new bool[count],
+                Sell = new bool[count],
+                StopLossFraction = Enumerable.Repeat (options.StopLossFraction, count).ToArray (),
+                TakeProfitFraction = Enumerable.Repeat (options.TakeProfitFraction, count).ToArray ()
             };
-        }
 
-        // ═══════════════════════════════════════════════════
-        //  УНИВЕРСАЛЬНЫЙ ДВИЖОК БЭКТЕСТА
-        // ═══════════════════════════════════════════════════
-
-        static BacktestResult RunBacktest (
-            List<Kline> klines, int fastPeriod, int slowPeriod, int rsiPeriod,
-            decimal stopLoss, decimal takeProfit,
-            bool useAdaptive, bool useLsma, bool useValidator,
-            decimal capital, decimal commission = 0.0004m)
-        {
-            List<decimal> closes = klines.Select (k => k.Close).ToList ();
-            List<decimal> highs = klines.Select (k => k.High).ToList ();
-            List<decimal> lows = klines.Select (k => k.Low).ToList ();
-            List<decimal> volumes = klines.Select (k => k.Volume).ToList ();
-
-            List<decimal> fastSma = CalcSMA (closes, fastPeriod);
-            List<decimal> slowSma = CalcSMA (closes, slowPeriod);
-            List<decimal> rsi = CalcRSI (closes, rsiPeriod);
-            List<decimal> atrList = CalcATR (highs, lows, closes, 14);
-            (List<decimal> upper, List<decimal> lower) bb = CalcBollingerBands (closes, 20);
-            List<decimal> macd = CalcMACD (closes);
-            List<decimal> lsma = useLsma ? CalcLSMA (closes, 20) : null;
-
-            decimal capitalStart = capital;
-            decimal position = 0;
-            decimal entryPrice = 0;
-            decimal peakCapital = capital;
-            decimal maxDrawdown = 0;
-            int winning = 0, losing = 0;
-            int tradeBars = 0;
-            int totalTradeBars = 0;
-            int currentWinStreak = 0, currentLoseStreak = 0;
-            int maxWinStreak = 0, maxLoseStreak = 0;
-            List<decimal> equityCurve = new List<decimal> { capital };
-
-            int startIdx = slowPeriod + 10;
-
-            for (int i = startIdx; i < closes.Count; i++)
+            if (useAdaptive)
             {
-                decimal price = closes[i];
-                bool buySignal = false, sellSignal = false;
-
-                int effectiveFast = fastPeriod;
-                int effectiveSlow = slowPeriod;
-                decimal adaptiveSl = stopLoss;
-                decimal adaptiveTp = takeProfit;
-
-                if (useAdaptive && i >= 100)
+                for (int i = 100; i < count; i++)
                 {
                     List<decimal> recentAtr = atrList.Skip (Math.Max (0, i - 100)).Take (100).Where (v => v > 0).ToList ();
                     List<decimal> olderAtr = atrList.Skip (Math.Max (0, i - 200)).Take (Math.Max (0, Math.Min (100, i - 100))).Where (v => v > 0).ToList ();
-
-                    if (recentAtr.Count > 10 && olderAtr.Count > 10)
+                    if (recentAtr.Count <= 10 || olderAtr.Count <= 10)
                     {
-                        decimal currentAtr = recentAtr.Last ();
-                        decimal avgAtr = olderAtr.Average ();
-                        decimal atrRatio = avgAtr > 0 ? currentAtr / avgAtr : 1m;
-
-                        decimal adaptiveFactor = MapRange (atrRatio, 0.5m, 2.0m, 0.7m, 1.5m);
-                        adaptiveFactor = Math.Clamp (adaptiveFactor, 0.5m, 1.5m);
-
-                        effectiveFast = Math.Max (3, (int)Math.Round (fastPeriod * (1m + (adaptiveFactor - 1m) * 0.3m)));
-                        effectiveSlow = Math.Max (effectiveFast + 3, (int)Math.Round (slowPeriod * (1m + (adaptiveFactor - 1m) * 0.3m)));
-                        adaptiveSl = stopLoss * (1m + (adaptiveFactor - 1m) * 0.4m);
-                        adaptiveTp = takeProfit * (1m + (adaptiveFactor - 1m) * 0.4m);
-
-                        if (effectiveFast != fastPeriod || effectiveSlow != slowPeriod)
-                        {
-                            List<decimal> adaptedFast = CalcSMA (closes, effectiveFast);
-                            List<decimal> adaptedSlow = CalcSMA (closes, effectiveSlow);
-
-                            if (i > 0 && adaptedFast[i] > 0 && adaptedSlow[i] > 0)
-                            {
-                                fastSma[i] = adaptedFast[i];
-                                slowSma[i] = adaptedSlow[i];
-                            }
-                        }
+                        continue;
                     }
+                    decimal atrRatio = olderAtr.Average () > 0 ? recentAtr.Last () / olderAtr.Average () : 1m;
+                    decimal adaptiveFactor = Math.Clamp (MapRange (atrRatio, 0.5m, 2.0m, 0.7m, 1.5m), 0.5m, 1.5m);
+                    int effectiveFast = Math.Max (3, (int)Math.Round (options.FastSmaPeriod * (1m + (adaptiveFactor - 1m) * thresholds.AdaptivePeriodMultiplier)));
+                    int effectiveSlow = Math.Max (effectiveFast + 3, (int)Math.Round (options.SlowSmaPeriod * (1m + (adaptiveFactor - 1m) * thresholds.AdaptivePeriodMultiplier)));
+                    fastAt[i] = GetCachedSma (smaCache, closes, effectiveFast)[i];
+                    slowAt[i] = GetCachedSma (smaCache, closes, effectiveSlow)[i];
+                    // SL и TP масштабируются одним множителем, как в живой логике;
+                    // значения фиксируются на сигнальной свече и не «плавают» в позиции.
+                    signals.StopLossFraction[i] = options.StopLossFraction * (1m + (adaptiveFactor - 1m) * thresholds.AdaptiveSlMultiplier);
+                    signals.TakeProfitFraction[i] = options.TakeProfitFraction * (1m + (adaptiveFactor - 1m) * thresholds.AdaptiveSlMultiplier);
                 }
+            }
 
-                if (i > 0 && fastSma[i] > 0 && slowSma[i] > 0)
+            int startIdx = options.SlowSmaPeriod + 10;
+            for (int i = startIdx; i < count; i++)
+            {
+                decimal price = closes[i];
+                bool buySignal = false;
+                bool sellSignal = false;
+
+                // 1. SMA crossover с подтверждением (как раньше).
+                if (i > 0 && fastAt[i] > 0 && slowAt[i] > 0 && fastAt[i - 1] > 0 && slowAt[i - 1] > 0)
                 {
-                    bool crossUp = fastSma[i - 1] <= slowSma[i - 1] && fastSma[i] > slowSma[i];
-                    bool crossDown = fastSma[i - 1] >= slowSma[i - 1] && fastSma[i] < slowSma[i];
-
+                    bool crossUp = fastAt[i - 1] <= slowAt[i - 1] && fastAt[i] > slowAt[i];
+                    bool crossDown = fastAt[i - 1] >= slowAt[i - 1] && fastAt[i] < slowAt[i];
                     if (crossUp)
                     {
                         bool confirmation = rsi[i] < 40 || price <= bb.lower[i] || (macd[i] > 0 && macd[i] > macd[Math.Max (0, i - 1)]);
@@ -841,7 +1035,6 @@ namespace BacktestRunner
                             buySignal = true;
                         }
                     }
-
                     if (crossDown)
                     {
                         bool confirmation = rsi[i] > 60 || price >= bb.upper[i] || (macd[i] < 0 && macd[i] < macd[Math.Max (0, i - 1)]);
@@ -852,11 +1045,54 @@ namespace BacktestRunner
                     }
                 }
 
-                if (useLsma && lsma != null && lsma[i] > 0 && i > 1)
+                if (variant == SignalVariant.AllSignals)
+                {
+                    // 2. RSI extreme + LSMA trend
+                    if (!buySignal && !sellSignal && lsma.Count > 0 && lsma[i] > 0 && i > 1)
+                    {
+                        if (rsi[i] < 30 && price > lsma[i])
+                        {
+                            buySignal = true;
+                        }
+                        else if (rsi[i] > 70 && price < lsma[i])
+                        {
+                            sellSignal = true;
+                        }
+                    }
+
+                    // 3. MACD histogram reversal
+                    if (!buySignal && !sellSignal && i > 0)
+                    {
+                        decimal prevMacd = macd[Math.Max (0, i - 1)];
+                        if (macd[i] > 0 && prevMacd <= 0 && rsi[i] < 45)
+                        {
+                            buySignal = true;
+                        }
+                        else if (macd[i] < 0 && prevMacd >= 0 && rsi[i] > 55)
+                        {
+                            sellSignal = true;
+                        }
+                    }
+
+                    // 4. BB bounce
+                    if (!buySignal && !sellSignal && bb.lower[i] > 0 && bb.upper[i] > 0)
+                    {
+                        if (price <= bb.lower[i] * 1.002m && rsi[i] < 35)
+                        {
+                            buySignal = true;
+                        }
+                        else if (price >= bb.upper[i] * 0.998m && rsi[i] > 65)
+                        {
+                            sellSignal = true;
+                        }
+                    }
+                }
+
+                // LSMA-фильтр против тренда.
+                if (useLsma && lsma.Count > 0 && lsma[i] > 0 && i > 1)
                 {
                     bool lsmaUptrend = closes[i] > lsma[i] && lsma[i] > lsma[i - 1];
                     bool lsmaDowntrend = closes[i] < lsma[i] && lsma[i] < lsma[i - 1];
-
                     if (buySignal && lsmaDowntrend)
                     {
                         buySignal = false;
@@ -867,27 +1103,16 @@ namespace BacktestRunner
                     }
                 }
 
+                // Validator (упрощённая эмуляция): risk-flag режет оба сигнала.
                 if (useValidator)
                 {
                     decimal avgVol20 = volumes.Skip (Math.Max (0, i - 20)).Take (20).Average ();
                     decimal volRatio = avgVol20 > 0 ? volumes[i] / avgVol20 : 1m;
                     decimal atrPercent = closes[i] > 0 && atrList[i] > 0 ? atrList[i] / closes[i] : 0;
-
-                    bool riskFlag = false;
-                    if (volRatio > 8m)
-                    {
-                        riskFlag = true;
-                    }
-                    if (atrPercent > 0.15m)
-                    {
-                        riskFlag = true;
-                    }
-
-                    if (rsi[i] > 80 || rsi[i] < 20)
-                    {
-                        riskFlag = true;
-                    }
-
+                    bool riskFlag = volRatio > thresholds.VolumeRatio
+                        || atrPercent > thresholds.AtrFraction
+                        || rsi[i] > thresholds.RsiHigh
+                        || rsi[i] < thresholds.RsiLow;
                     if (riskFlag)
                     {
                         buySignal = false;
@@ -895,279 +1120,184 @@ namespace BacktestRunner
                     }
                 }
 
-                if (position == 0 && buySignal)
+                signals.Buy[i] = buySignal;
+                signals.Sell[i] = sellSignal;
+            }
+
+            return signals;
+        }
+
+        // ═══════════════════════════════════════════════════
+        //  ЧЕСТНЫЙ ДВИЖОК: сигнал по закрытой свече i,
+        //  исполнение по open свечи i+1, SL/TP внутри свечи
+        // ═══════════════════════════════════════════════════
+
+        static BacktestResult RunBacktest (List<Kline> klines, decimal capital, BacktestOptions options, SignalVariant variant, ValidatorThresholds thresholds)
+        {
+            int count = klines.Count;
+            int firstExecutionIndex = options.SlowSmaPeriod + 11;
+            List<decimal> equityCurve = new List<decimal> { capital };
+            TradeLedger ledger = new TradeLedger (capital, options.CommissionRate, options.SlippageRate);
+
+            if (count <= firstExecutionIndex)
+            {
+                return BuildResult (ledger, capital, equityCurve, 0m, options);
+            }
+
+            SignalSet signals = GenerateSignals (klines, options, variant, thresholds);
+            decimal buyAndHoldReturn = ComputeBuyAndHoldReturn (klines, capital, options, firstExecutionIndex);
+
+            for (int j = firstExecutionIndex; j < count; j++)
+            {
+                Kline candle = klines[j];
+                int signalIndex = j - 1;
+
+                // Исполнение по open: вход, если были вне позиции, либо выход
+                // по sell-сигналу. Переворота в той же свече нет.
+                if (!ledger.IsOpen && signals.Buy[signalIndex])
                 {
-                    decimal cost = capital * commission;
-                    capital -= cost;
-                    position = capital / price;
-                    capital = 0;
-                    entryPrice = price;
-                    tradeBars = 0;
+                    ledger.TryOpen (candle.Open, signals.StopLossFraction[signalIndex], signals.TakeProfitFraction[signalIndex], j, options);
                 }
-                else if (position > 0)
+                else if (ledger.IsOpen && signals.Sell[signalIndex])
                 {
-                    tradeBars++;
-                    decimal sl = entryPrice * (1 - adaptiveSl);
-                    decimal tp = entryPrice * (1 + adaptiveTp);
-                    bool stopHit = price <= sl;
-                    bool takeHit = price >= tp;
+                    ledger.CloseAt (candle.Open, j);
+                }
 
-                    if (sellSignal || stopHit || takeHit)
+                // SL/TP внутри свечи по high/low, включая свечу входа.
+                // При достижении обоих уровней в одной свече приоритет у стопа:
+                // порядок движения внутри свечи неизвестен, берём худший исход.
+                // При гэпе через уровень выход по open, а не по цене уровня.
+                if (ledger.IsOpen)
+                {
+                    bool stopHit = candle.Low <= ledger.StopPrice;
+                    bool takeHit = candle.High >= ledger.TakePrice;
+                    if (stopHit)
                     {
-                        capital = position * price;
-                        decimal cost = capital * commission;
-                        capital -= cost;
-                        position = 0;
-
-                        totalTradeBars += tradeBars;
-
-                        decimal pnl = (price - entryPrice) / entryPrice;
-                        if (pnl > 0)
-                        {
-                            winning++;
-                            currentWinStreak++;
-                            currentLoseStreak = 0;
-                            if (currentWinStreak > maxWinStreak)
-                            {
-                                maxWinStreak = currentWinStreak;
-                            }
-                        }
-                        else
-                        {
-                            losing++;
-                            currentLoseStreak++;
-                            currentWinStreak = 0;
-                            if (currentLoseStreak > maxLoseStreak)
-                            {
-                                maxLoseStreak = currentLoseStreak;
-                            }
-                        }
-
-                        if (capital > peakCapital)
-                        {
-                            peakCapital = capital;
-                        }
-                        decimal dd = (peakCapital - capital) / peakCapital * 100;
-                        if (dd > maxDrawdown)
-                        {
-                            maxDrawdown = dd;
-                        }
+                        decimal basePrice = candle.Open < ledger.StopPrice ? candle.Open : ledger.StopPrice;
+                        ledger.CloseAt (basePrice, j);
+                    }
+                    else if (takeHit)
+                    {
+                        decimal basePrice = candle.Open > ledger.TakePrice ? candle.Open : ledger.TakePrice;
+                        ledger.CloseAt (basePrice, j);
                     }
                 }
 
-                equityCurve.Add (position > 0 ? position * price : capital);
+                // Mark-to-market по close свечи.
+                equityCurve.Add (ledger.Cash + ledger.Quantity * candle.Close);
             }
 
-            if (position > 0)
+            // Финальная открытая позиция закрывается с проскальзыванием и комиссией.
+            if (ledger.IsOpen)
             {
-                capital = position * closes.Last ();
+                ledger.CloseAt (klines[count - 1].Close, count - 1);
+                equityCurve.Add (ledger.Cash);
             }
 
-            decimal totalReturn = (capital - capitalStart) / capitalStart * 100;
-            int totalTrades = winning + losing;
-            decimal winRate = totalTrades > 0 ? (decimal)winning / totalTrades * 100 : 0;
+            return BuildResult (ledger, capital, equityCurve, buyAndHoldReturn, options);
+        }
 
-            decimal sharpe = 0;
-            if (equityCurve.Count > 1)
+        // Бенчмарк: вся сумма в активе с первой свечи исполнения до конца,
+        // с теми же комиссией и проскальзыванием, без сайзинга и MIN_NOTIONAL.
+        static decimal ComputeBuyAndHoldReturn (List<Kline> klines, decimal capital, BacktestOptions options, int firstExecutionIndex)
+        {
+            if (capital <= 0m || firstExecutionIndex >= klines.Count)
             {
-                List<decimal> rets = new List<decimal> ();
+                return 0m;
+            }
+            decimal entryExecPrice = klines[firstExecutionIndex].Open * (1m + options.SlippageRate);
+            if (entryExecPrice <= 0m)
+            {
+                return 0m;
+            }
+            decimal notional = capital / (1m + options.CommissionRate);
+            decimal quantity = notional / entryExecPrice;
+            decimal exitExecPrice = klines[klines.Count - 1].Close * (1m - options.SlippageRate);
+            decimal proceeds = quantity * exitExecPrice;
+            decimal finalCash = proceeds * (1m - options.CommissionRate);
+            return (finalCash - capital) / capital * 100m;
+        }
+
+        static BacktestResult BuildResult (TradeLedger ledger, decimal capitalStart, List<decimal> equityCurve, decimal buyAndHoldReturn, BacktestOptions options)
+        {
+            decimal finalEquity = ledger.Cash;
+            decimal totalReturn = capitalStart > 0m ? (finalEquity - capitalStart) / capitalStart * 100m : 0m;
+            int totalTrades = ledger.Winning + ledger.Losing;
+            decimal winRate = totalTrades > 0 ? (decimal)ledger.Winning / totalTrades * 100m : 0m;
+
+            // Profit factor по деньгам, а не по количеству сделок.
+            decimal profitFactor = 0m;
+            if (ledger.GrossLoss > 0m)
+            {
+                profitFactor = ledger.GrossProfit / ledger.GrossLoss;
+            }
+            else if (ledger.GrossProfit > 0m)
+            {
+                profitFactor = ProfitFactorCapWhenNoLosses;
+            }
+
+            // Max drawdown по всей equity curve (mark-to-market),
+            // а не только в моменты закрытия сделок.
+            decimal peak = equityCurve.Count > 0 ? equityCurve[0] : capitalStart;
+            decimal maxDrawdown = 0m;
+            foreach (decimal equity in equityCurve)
+            {
+                if (equity > peak)
+                {
+                    peak = equity;
+                }
+                if (peak > 0m)
+                {
+                    decimal drawdown = (peak - equity) / peak * 100m;
+                    if (drawdown > maxDrawdown)
+                    {
+                        maxDrawdown = drawdown;
+                    }
+                }
+            }
+
+            // Sharpe по доходностям между свечами equity curve,
+            // годовизация sqrt(баров в году): для 1h sqrt(8760).
+            decimal sharpe = 0m;
+            if (equityCurve.Count > 2)
+            {
+                List<decimal> returns = new List<decimal> ();
                 for (int j = 1; j < equityCurve.Count; j++)
                 {
-                    if (equityCurve[j - 1] > 0)
+                    if (equityCurve[j - 1] > 0m)
                     {
-                        rets.Add ((equityCurve[j] - equityCurve[j - 1]) / equityCurve[j - 1]);
+                        returns.Add ((equityCurve[j] - equityCurve[j - 1]) / equityCurve[j - 1]);
                     }
                 }
-                if (rets.Count > 0)
+                if (returns.Count > 1)
                 {
-                    decimal avg = rets.Average ();
-                    decimal std = StdDev (rets);
-                    sharpe = std > 0 ? avg / std * (decimal)Math.Sqrt (252) : 0;
+                    decimal avg = returns.Average ();
+                    decimal std = StdDev (returns);
+                    sharpe = std > 0m ? avg / std * (decimal)Math.Sqrt ((double)options.BarsPerYear) : 0m;
                 }
             }
-
-            decimal profitFactor = losing > 0 && winning > 0 ? (decimal)winning / losing : 0;
-            decimal avgTradeBars = totalTrades > 0 ? (decimal)totalTradeBars / totalTrades : 0;
 
             return new BacktestResult
             {
                 TotalReturn = totalReturn,
+                BuyAndHoldReturn = buyAndHoldReturn,
+                FinalEquity = finalEquity,
                 WinRate = winRate,
                 TotalTrades = totalTrades,
-                WinningTrades = winning,
-                LosingTrades = losing,
+                WinningTrades = ledger.Winning,
+                LosingTrades = ledger.Losing,
                 MaxDrawdown = maxDrawdown,
                 SharpeRatio = sharpe,
                 ProfitFactor = profitFactor,
+                GrossProfit = ledger.GrossProfit,
+                GrossLoss = ledger.GrossLoss,
+                TotalFees = ledger.TotalFees,
+                SkippedMinNotional = ledger.SkippedMinNotional,
                 EquityCurve = equityCurve,
-                MaxWinStreak = maxWinStreak,
-                MaxLoseStreak = maxLoseStreak,
-                AvgTradeBars = avgTradeBars
+                MaxWinStreak = ledger.MaxWinStreak,
+                MaxLoseStreak = ledger.MaxLoseStreak,
+                AvgTradeBars = totalTrades > 0 ? (decimal)ledger.TotalTradeBars / totalTrades : 0m
             };
-        }
-
-        // ═══════════════════════════════════════════════════
-        //  МУЛЬТИ-ПОЗИЦИОННЫЙ БЭКТЕСТ
-        // ═══════════════════════════════════════════════════
-
-        static BacktestResult RunMultiPositionBacktest (
-            List<Kline> klines, int fastPeriod, int slowPeriod, int rsiPeriod,
-            decimal stopLoss, decimal takeProfit, int maxPositions,
-            bool useAdaptive, bool useLsma, bool useValidator,
-            decimal capital, decimal commission = 0.0004m)
-        {
-            List<decimal> closes = klines.Select (k => k.Close).ToList ();
-            List<decimal> highs = klines.Select (k => k.High).ToList ();
-            List<decimal> lows = klines.Select (k => k.Low).ToList ();
-            List<decimal> volumes = klines.Select (k => k.Volume).ToList ();
-
-            List<decimal> fastSma = CalcSMA (closes, fastPeriod);
-            List<decimal> slowSma = CalcSMA (closes, slowPeriod);
-            List<decimal> rsi = CalcRSI (closes, rsiPeriod);
-            List<decimal> atrList = CalcATR (highs, lows, closes, 14);
-            (List<decimal> upper, List<decimal> lower) bb = CalcBollingerBands (closes, 20);
-            List<decimal> macd = CalcMACD (closes);
-            List<decimal> lsma = useLsma ? CalcLSMA (closes, 20) : null;
-
-            decimal capitalStart = capital;
-            decimal freeCash = capital;
-            decimal peakCapital = capital;
-            decimal maxDrawdown = 0;
-            int winning = 0, losing = 0;
-            int totalTradeBars = 0;
-            int currentWinStreak = 0, currentLoseStreak = 0;
-            int maxWinStreak = 0, maxLoseStreak = 0;
-            List<decimal> equityCurve = new List<decimal> { capital };
-
-            var openPositions = new List<MultiPosition> ();
-            int startIdx = slowPeriod + 10;
-
-            for (int i = startIdx; i < closes.Count; i++)
-            {
-                decimal price = closes[i];
-
-                for (int p = openPositions.Count - 1; p >= 0; p--)
-                {
-                    var pos = openPositions[p];
-                    pos.BarsHeld++;
-                    decimal sl = pos.EntryPrice * (1 - stopLoss);
-                    decimal tp = pos.EntryPrice * (1 + takeProfit);
-
-                    if (price <= sl || price >= tp)
-                    {
-                        decimal proceeds = pos.Quantity * price;
-                        decimal cost = proceeds * commission;
-                        freeCash += proceeds - cost;
-                        totalTradeBars += pos.BarsHeld;
-
-                        decimal pnl = (price - pos.EntryPrice) / pos.EntryPrice;
-                        if (pnl > 0) { winning++; currentWinStreak++; currentLoseStreak = 0; if (currentWinStreak > maxWinStreak) maxWinStreak = currentWinStreak; }
-                        else { losing++; currentLoseStreak++; currentWinStreak = 0; if (currentLoseStreak > maxLoseStreak) maxLoseStreak = currentLoseStreak; }
-
-                        openPositions.RemoveAt (p);
-                    }
-                }
-
-                decimal totalEquity = freeCash + openPositions.Sum (op => op.Quantity * price);
-                if (totalEquity > peakCapital) peakCapital = totalEquity;
-                decimal dd = peakCapital > 0 ? (peakCapital - totalEquity) / peakCapital * 100 : 0;
-                if (dd > maxDrawdown) maxDrawdown = dd;
-
-                if (openPositions.Count < maxPositions && freeCash > capital * 0.05m)
-                {
-                    bool buySignal = false;
-                    if (i > 0 && fastSma[i] > 0 && slowSma[i] > 0)
-                    {
-                        bool crossUp = fastSma[i - 1] <= slowSma[i - 1] && fastSma[i] > slowSma[i];
-                        if (crossUp)
-                        {
-                            bool c = rsi[i] < 40 || price <= bb.lower[i] || (macd[i] > 0 && macd[i] > macd[Math.Max (0, i - 1)]);
-                            if (c) buySignal = true;
-                        }
-                    }
-
-                    if (useLsma && lsma != null && lsma[i] > 0 && i > 1)
-                    {
-                        if (buySignal && closes[i] < lsma[i] && lsma[i] < lsma[i - 1]) buySignal = false;
-                    }
-
-                    if (useValidator)
-                    {
-                        decimal avgVol20 = volumes.Skip (Math.Max (0, i - 20)).Take (20).Average ();
-                    decimal volRatio = avgVol20 > 0 ? volumes[i] / avgVol20 : 1m;
-                        decimal atrPercent = closes[i] > 0 && atrList[i] > 0 ? atrList[i] / closes[i] : 0;
-                        if (volRatio > 8m || atrPercent > 0.15m || rsi[i] > 80 || rsi[i] < 20) buySignal = false;
-                    }
-
-                    if (buySignal)
-                    {
-                        decimal investPerPos = freeCash * 0.3m;
-                        if (investPerPos > capital * 0.05m)
-                        {
-                            decimal cost = investPerPos * commission;
-                            freeCash -= (investPerPos + cost);
-                            openPositions.Add (new MultiPosition
-                            {
-                                EntryPrice = price,
-                                Quantity = investPerPos / price,
-                                BarsHeld = 0
-                            });
-                        }
-                    }
-                }
-
-                equityCurve.Add (freeCash + openPositions.Sum (op => op.Quantity * price));
-            }
-
-            decimal finalPrice = closes.Last ();
-            foreach (var pos in openPositions)
-            {
-                freeCash += pos.Quantity * finalPrice * (1 - commission);
-                totalTradeBars += pos.BarsHeld;
-                decimal pnl = (finalPrice - pos.EntryPrice) / pos.EntryPrice;
-                if (pnl > 0) winning++; else losing++;
-            }
-
-            decimal totalReturn = (freeCash - capitalStart) / capitalStart * 100;
-            int totalTrades = winning + losing;
-            decimal winRate = totalTrades > 0 ? (decimal)winning / totalTrades * 100 : 0;
-            decimal profitFactor = losing > 0 && winning > 0 ? (decimal)winning / losing : 0;
-
-            decimal sharpe = 0;
-            if (equityCurve.Count > 1)
-            {
-                List<decimal> rets = new List<decimal> ();
-                for (int j = 1; j < equityCurve.Count; j++)
-                {
-                    if (equityCurve[j - 1] > 0)
-                        rets.Add ((equityCurve[j] - equityCurve[j - 1]) / equityCurve[j - 1]);
-                }
-                if (rets.Count > 0)
-                {
-                    decimal avg = rets.Average ();
-                    decimal std = StdDev (rets);
-                    sharpe = std > 0 ? avg / std * (decimal)Math.Sqrt (252) : 0;
-                }
-            }
-
-            decimal avgTradeBarsResult = totalTrades > 0 ? (decimal)totalTradeBars / totalTrades : 0;
-
-            return new BacktestResult
-            {
-                TotalReturn = totalReturn, WinRate = winRate, TotalTrades = totalTrades,
-                WinningTrades = winning, LosingTrades = losing, MaxDrawdown = maxDrawdown,
-                SharpeRatio = sharpe, ProfitFactor = profitFactor,
-                EquityCurve = equityCurve,
-                MaxWinStreak = maxWinStreak, MaxLoseStreak = maxLoseStreak,
-                AvgTradeBars = avgTradeBarsResult
-            };
-        }
-
-        class MultiPosition
-        {
-            public decimal EntryPrice { get; set; }
-            public decimal Quantity { get; set; }
-            public int BarsHeld { get; set; }
         }
 
         // ═══════════════════════════════════════════════════
@@ -1373,6 +1503,8 @@ namespace BacktestRunner
         class BacktestResult
         {
             public decimal TotalReturn { get; set; }
+            public decimal BuyAndHoldReturn { get; set; }
+            public decimal FinalEquity { get; set; }
             public decimal WinRate { get; set; }
             public int TotalTrades { get; set; }
             public int WinningTrades { get; set; }
@@ -1380,6 +1512,10 @@ namespace BacktestRunner
             public decimal MaxDrawdown { get; set; }
             public decimal SharpeRatio { get; set; }
             public decimal ProfitFactor { get; set; }
+            public decimal GrossProfit { get; set; }
+            public decimal GrossLoss { get; set; }
+            public decimal TotalFees { get; set; }
+            public int SkippedMinNotional { get; set; }
             public List<decimal> EquityCurve { get; set; } = new List<decimal> ();
             public int MaxWinStreak { get; set; }
             public int MaxLoseStreak { get; set; }
