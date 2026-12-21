@@ -39,6 +39,14 @@ namespace BinanceBotWpf.Services.Strategies
         private bool _requireVolumeConfirmation = true;
         private decimal _minVolumeRatio = 0.8m;
 
+        // Режим сигналов для ablation гипотез: "Auto" | "TrendOnly" | "MeanReversionOnly".
+        // "Auto" — входы разрешает фактический режим рынка (тренд/боковик по SMA, см. AnalyzeAsync);
+        // "TrendOnly" — mean-reversion входы в боковике отключены, остаётся трендовая гипотеза;
+        // "MeanReversionOnly" — входы по SMA-кроссоверу отключены, остаётся mean-reversion в боковике.
+        // Режим ограничивает только входы: выходы (обратный кроссовер, подтверждённый RSI>70)
+        // не блокируются ни в одном режиме, чтобы не запирать открытую позицию.
+        public string SignalRegimeMode { get; set; } = "Auto";
+
         public TradingStrategy(Action<string> logger)
         {
             _logger = logger;
@@ -73,6 +81,32 @@ namespace BinanceBotWpf.Services.Strategies
         {
             _requireVolumeConfirmation = requireConfirmation;
             _minVolumeRatio = minRatio;
+        }
+
+        /// <summary>
+        /// Применить ablation-настройки из TradingSettings: флаги эшелонов
+        /// (AdaptiveAgent/SignalValidator/NewsSentinel), режим сигналов и фильтр объёма.
+        /// Сами объекты эшелонов по-прежнему задаются через SetAdaptiveAgent/SetSignalValidator/
+        /// SetNewsSentinel; здесь переключается только их включённость, поэтому метод можно
+        /// вызывать повторно при горячей перезагрузке настроек.
+        /// ВАЖНО: вызывающий код обязан вызывать этот метод — сейчас TradingService читает флаги
+        /// эшелонов из BotConfig один раз при старте, и переключение *Enabled в TradingSettings
+        /// (UI) на стратегию само по себе не влияет.
+        /// </summary>
+        public void ApplySettings(TradingSettings settings)
+        {
+            if (settings == null)
+            {
+                return;
+            }
+
+            _adaptiveEnabled = settings.AdaptiveAgentEnabled;
+            _signalValidatorEnabled = settings.SignalValidatorEnabled;
+            _newsSentinelEnabled = settings.NewsSentinelEnabled;
+            SignalRegimeMode = string.IsNullOrWhiteSpace (settings.SignalRegimeMode)
+                ? "Auto"
+                : settings.SignalRegimeMode.Trim ();
+            SetVolumeFilter (settings.RequireVolumeConfirmation, settings.MinVolumeRatio);
         }
 
         /// <summary>
@@ -193,57 +227,163 @@ namespace BinanceBotWpf.Services.Strategies
                     result.Indicators["aiRiskLevel"] = riskVal;
                 }
 
-                // ═══════ Базовый сигнал от SMA ═══════
-                var baseSignal = _strategyEngine.AnalyzePairWithWallet (symbol, closes, adaptiveFastSma, adaptiveSlowSma, currentPrice);
+                // ═══════ Режим рынка: тренд vs боковик ═══════
+                // Раньше трендовая (SMA-кроссовер) и контртрендовая (RSI-экстрим) логики
+                // срабатывали независимо: покупка при RSI<30 шла против даунтренда
+                // («падающий нож»), а продажа при RSI>70 резала трендовую позицию на
+                // первом импульсе. Теперь режим определяется явно по структуре SMA
+                // и разрешает/запрещает контртрендовые входы:
+                //   аптренд   — fastSma > slowSma и цена выше slowSma;
+                //   даунтренд — fastSma < slowSma и цена ниже slowSma (подтверждённый);
+                //   боковик   — всё остальное (SMA и цена не согласованы, тренд не подтверждён).
+                // ADX из AdaptiveAgent здесь сознательно не используется: режим не должен
+                // меняться при выключении эшелона, иначе ablation эшелонов нечистый.
+                bool smaUptrend = fastSma > slowSma && currentPrice > slowSma;
+                bool smaDowntrend = fastSma < slowSma && currentPrice < slowSma;
+                bool sideways = !smaUptrend && !smaDowntrend;
+                string marketRegime = smaUptrend ? "аптренд" : ( smaDowntrend ? "даунтренд" : "боковик" );
+                decimal smaGapPercent = slowSma > 0 ? Math.Abs (fastSma - slowSma) / slowSma : 0m;
+                result.Indicators["marketRegime"] = smaUptrend ? 1m : ( smaDowntrend ? -1m : 0m );
+                result.Indicators["smaGapPercent"] = smaGapPercent;
 
-                // ═══════ RSI extremes — приоритетный сигнал, работает даже при SMA trend ═══════
-                bool rsiSignalFired = false;
+                bool trendOnlyMode = string.Equals (SignalRegimeMode, "TrendOnly", StringComparison.OrdinalIgnoreCase);
+                bool meanReversionOnlyMode = string.Equals (SignalRegimeMode, "MeanReversionOnly", StringComparison.OrdinalIgnoreCase);
+
                 bool lsmaAvailable = lsma > 0 && lsma != currentPrice;
-                bool lsmaUptrend = lsmaAvailable && currentPrice > lsma;
                 bool lsmaDowntrend = lsmaAvailable && currentPrice < lsma;
+                result.Indicators["lsmaAvailable"] = lsmaAvailable ? 1m : 0m;
 
-                if (rsi < 30 && ( lsmaUptrend || !lsmaAvailable ))
+                // Mean-reversion покупка (RSI<30, отскок от нижней BB) разрешена только:
+                // (а) как откат в аптренде или (б) в боковике. Против подтверждённого
+                // даунтренда запрещена всегда, в любом режиме SignalRegimeMode.
+                bool meanReversionBuyAllowed = ( smaUptrend && !meanReversionOnlyMode )
+                    || ( sideways && !trendOnlyMode );
+
+                // Продажа по перекупленности (RSI>70, отскок от верхней BB) — это выход.
+                // В аптренде одного RSI>70 мало: нужно подтверждение разворота импульса
+                // (цена ниже fastSma или цена ниже LSMA), иначе позиция режется на
+                // первом же импульсе тренда. В даунтренде и в боковике продажа разрешена
+                // без подтверждения; в TrendOnly подтверждение требуется и в боковике.
+                bool sellConfirmation = currentPrice < fastSma || lsmaDowntrend;
+                bool overboughtSellAllowed = smaDowntrend || sellConfirmation
+                    || ( sideways && !trendOnlyMode );
+
+                // ═══════ Базовый сигнал от SMA ═══════
+                StrategySignal baseSignal = _strategyEngine.AnalyzePairWithWallet (symbol, closes, adaptiveFastSma, adaptiveSlowSma, currentPrice);
+
+                // Тип базового сигнала фиксируем сразу по причине StrategyEngine, а не
+                // поиском "SMA" в итоговой строке: причины Hold тоже содержат "SMA".
+                bool isSmaCrossover = baseSignal.Reason.Contains ("крест SMA");
+                bool isEngineBbSignal = baseSignal.Reason.Contains ("BB");
+                string regimeBlockedReason = null;
+
+                if (isSmaCrossover && baseSignal.Action == TradeAction.Buy && meanReversionOnlyMode)
                 {
+                    // В MeanReversionOnly вход по кроссоверу отключён (выход по обратному
+                    // кроссоверу не блокируется — см. комментарий у SignalRegimeMode).
+                    regimeBlockedReason = $"Покупка по кроссоверу отключена режимом MeanReversionOnly ({marketRegime})";
+                    baseSignal.Action = TradeAction.Hold;
+                    baseSignal.Reason = regimeBlockedReason;
+                    isSmaCrossover = false;
+                }
+                else if (isEngineBbSignal && baseSignal.Action == TradeAction.Buy && !meanReversionBuyAllowed)
+                {
+                    regimeBlockedReason = smaDowntrend
+                        ? $"BB-покупка запрещена против даунтренда (RSI={rsi:F1})"
+                        : $"BB-покупка отключена режимом {SignalRegimeMode} ({marketRegime}, RSI={rsi:F1})";
+                    baseSignal.Action = TradeAction.Hold;
+                    baseSignal.Reason = regimeBlockedReason;
+                }
+                else if (isEngineBbSignal && baseSignal.Action == TradeAction.Sell && !overboughtSellAllowed)
+                {
+                    regimeBlockedReason = $"BB-продажа в аптренде без подтверждения разворота (RSI={rsi:F1})";
+                    baseSignal.Action = TradeAction.Hold;
+                    baseSignal.Reason = regimeBlockedReason;
+                }
+
+                // ═══════ RSI extremes — только в разрешённом режимом направлении ═══════
+                // RSI-экстрим не перекрывает противоположный SMA-кроссовер той же свечи:
+                // свежий кроссовер — более сильное свидетельство смены тренда, чем экстрим RSI.
+                bool rsiSignalFired = false;
+                bool crossoverActive = isSmaCrossover && baseSignal.Action != TradeAction.Hold;
+
+                if (rsi < 30 && meanReversionBuyAllowed && lsmaAvailable
+                    && !( crossoverActive && baseSignal.Action == TradeAction.Sell ))
+                {
+                    // LSMA здесь — гейт достаточности данных, а не направление: направление
+                    // уже отсекает режим рынка, а в боковике цена у нижней границы закономерно
+                    // ниже LSMA. Раньше при !lsmaAvailable вход разрешался вообще без фильтра —
+                    // теперь без LSMA RSI-покупка не срабатывает (остаются кроссовер/MACD/BB).
                     baseSignal.Action = TradeAction.Buy;
-                    baseSignal.Reason = lsmaUptrend
-                        ? $"RSI перепродан ({rsi:F1}) + LSMA uptrend"
-                        : $"RSI перепродан ({rsi:F1})";
+                    baseSignal.Reason = smaUptrend
+                        ? $"RSI перепродан ({rsi:F1}), откат в аптренде"
+                        : $"RSI перепродан ({rsi:F1}), mean-reversion в боковике";
                     rsiSignalFired = true;
                 }
-                else if (rsi > 70 && ( lsmaDowntrend || !lsmaAvailable ))
+                else if (rsi > 70 && overboughtSellAllowed
+                    && !( crossoverActive && baseSignal.Action == TradeAction.Buy ))
                 {
+                    // Для продажи lsmaAvailable не требуется: это выход, контртрендовый
+                    // случай уже отсечён overboughtSellAllowed, а блокировать выход из-за
+                    // нехватки данных для LSMA опаснее, чем разрешить его.
                     baseSignal.Action = TradeAction.Sell;
-                    baseSignal.Reason = lsmaDowntrend
-                        ? $"RSI перекуплен ({rsi:F1}) + LSMA downtrend"
-                        : $"RSI перекуплен ({rsi:F1})";
+                    baseSignal.Reason = smaUptrend
+                        ? $"RSI перекуплен ({rsi:F1}) + подтверждение разворота в аптренде"
+                        : $"RSI перекуплен ({rsi:F1}, {marketRegime})";
                     rsiSignalFired = true;
+                }
+                else if (rsi < 30 && !meanReversionBuyAllowed && regimeBlockedReason == null)
+                {
+                    regimeBlockedReason = smaDowntrend
+                        ? $"RSI-покупка запрещена против даунтренда (RSI={rsi:F1})"
+                        : $"RSI-покупка отключена режимом {SignalRegimeMode} ({marketRegime}, RSI={rsi:F1})";
+                }
+                else if (rsi > 70 && !overboughtSellAllowed && regimeBlockedReason == null)
+                {
+                    regimeBlockedReason = $"RSI-продажа без подтверждения разворота ({marketRegime}, RSI={rsi:F1})";
                 }
 
                 // ═══════ MACD / BB — если нет ни SMA, ни RSI сигнала ═══════
+                // Те же режимные гейты, что и выше: иначе заблокированная BB/RSI-покупка
+                // тут же сработала бы повторно как вторичный сигнал.
                 if (!rsiSignalFired && baseSignal.Action == TradeAction.Hold)
                 {
                     // MACD histogram reversal (порог относительно цены: 0.01%)
                     decimal macdThreshold = currentPrice * 0.0001m;
-                    if (macdHist > macdThreshold && prevMacdHist <= 0 && rsi < 45)
+                    if (macdHist > macdThreshold && prevMacdHist <= 0 && rsi < 45
+                        && ( !smaDowntrend || currentPrice > fastSma ) && !meanReversionOnlyMode)
                     {
+                        // MACD-покупка — трендовый вход. В даунтренде разрешена только если
+                        // краткосрочная структура уже развернулась (цена выше fastSma):
+                        // пересечение MACD вверх + цена над fastSma — подтверждённый разворот,
+                        // в отличие от голого RSI-экстрима, который против даунтренда запрещён.
+                        // В MeanReversionOnly отключена вместе с кроссовером.
                         baseSignal.Action = TradeAction.Buy;
                         baseSignal.Reason = $"MACD пересечение вверх (гист={macdHist:F4}) + RSI={rsi:F1}";
                     }
                     else if (macdHist < -macdThreshold && prevMacdHist >= 0 && rsi > 55)
                     {
+                        // MACD-продажа разрешена и в аптренде: пересечение гистограммы вниз
+                        // само является подтверждением разворота импульса (выход, не вход).
                         baseSignal.Action = TradeAction.Sell;
                         baseSignal.Reason = $"MACD пересечение вниз (гист={macdHist:F4}) + RSI={rsi:F1}";
                     }
                     // BB bounce (ужесточённые пороги — ближе к полосе)
-                    else if (currentPrice <= bbLower * 1.002m && rsi < 35)
+                    else if (currentPrice <= bbLower * 1.002m && rsi < 35 && meanReversionBuyAllowed)
                     {
                         baseSignal.Action = TradeAction.Buy;
-                        baseSignal.Reason = $"BB отскок от нижней + RSI={rsi:F1}";
+                        baseSignal.Reason = $"BB отскок от нижней + RSI={rsi:F1} ({marketRegime})";
                     }
-                    else if (currentPrice >= bbUpper * 0.998m && rsi > 65)
+                    else if (currentPrice >= bbUpper * 0.998m && rsi > 65 && overboughtSellAllowed)
                     {
                         baseSignal.Action = TradeAction.Sell;
-                        baseSignal.Reason = $"BB отскок от верхней + RSI={rsi:F1}";
+                        baseSignal.Reason = $"BB отскок от верхней + RSI={rsi:F1} ({marketRegime})";
+                    }
+                    else if (regimeBlockedReason != null)
+                    {
+                        // Сигнал был, но его запретил режим рынка — причина важнее
+                        // общей строки "нет сигнала" для разбора ablation в логах.
+                        baseSignal.Reason = regimeBlockedReason;
                     }
                     // SMA trend direction (без сигнала — только для логов)
                     else if (fastSma > slowSma)
@@ -256,8 +396,11 @@ namespace BinanceBotWpf.Services.Strategies
                     }
                 }
 
-                // SMA crossover — пропускаем напрямую (достаточно надёжный сигнал)
-                bool isSmaCrossover = baseSignal.Reason.Contains ("SMA");
+                // SMA crossover — пропускаем напрямую (достаточно надёжный сигнал).
+                // isSmaCrossover определён выше по исходной причине StrategyEngine.
+                // Если RSI-экстрим совпал по направлению с кроссовером, сигнал идёт
+                // этой веткой и проходит объёмный фильтр; противоположный кроссовер
+                // RSI-экстрим не перекрывает (см. crossoverActive выше).
                 if (isSmaCrossover && baseSignal.Action != TradeAction.Hold)
                 {
                     bool volumeOk = !_requireVolumeConfirmation || volumeRatio >= _minVolumeRatio;
@@ -353,7 +496,7 @@ namespace BinanceBotWpf.Services.Strategies
                     result.Indicators["adaptiveSlMultiplier"] = adaptiveSlMultiplier;
                 }
 
-                _logger?.Invoke ($"📊 {symbol}: {result.Reason} (RSI={rsi:F1}, MACD={macdHist:F4}, LSMA={lsma:F2}, regime={regime})");
+                _logger?.Invoke ($"📊 {symbol}: {result.Reason} (RSI={rsi:F1}, MACD={macdHist:F4}, LSMA={lsma:F2}, рынок={marketRegime}, волатильность={regime})");
             }
             catch (Exception ex)
             {

@@ -71,6 +71,14 @@ namespace BinanceBotWpf.Models
         public bool NewsSentinelEnabled { get; set; } = true;
         public int NewsSentinelBlockMinutes { get; set; } = 5;
 
+        // Режим сигналов (ablation гипотез, см. TradingStrategy):
+        // "Auto" — режим рынка определяется по SMA: в тренде разрешён откат по RSI,
+        //          в боковике — mean-reversion, против подтверждённого тренда входы запрещены;
+        // "TrendOnly" — только трендовая гипотеза: mean-reversion входы в боковике отключены;
+        // "MeanReversionOnly" — только mean-reversion в боковике: входы по SMA-кроссоверу отключены.
+        // Выходы (обратный кроссовер, подтверждённый RSI>70) режим не блокирует.
+        public string SignalRegimeMode { get; set; } = "Auto";
+
         // Настройки фильтрации
         public bool RequireVolumeConfirmation { get; set; } = true;
         public decimal MinVolumeRatio { get; set; } = 0.8m;
