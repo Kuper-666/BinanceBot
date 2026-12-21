@@ -40,10 +40,11 @@ namespace BinanceBotWpf.Tests
         // --- Регрессионные тесты на баг "бот видит сигнал BUY, но молча ничего не покупает" ---
 
         [Fact]
-        public void CalculatePositionQuantity_SmallBalance_RaisesToMinNotional_InsteadOfSilentlyFailing()
+        public void CalculatePositionQuantity_SmallRisk_SkipsInsteadOfRaisingToMinNotional()
         {
-            // Воспроизводит реальный сценарий пользователя: баланс 73 USDC, риск 2% = 1.46 USDC,
-            // что ниже минимального ордера на бирже. Раньше это приводило к молчаливому отказу.
+            // Баланс 73 USDC, бюджет 1.46 USDC ниже минимального ордера.
+            // Раньше сумма принудительно поднималась до MIN_NOTIONAL, превышая риск;
+            // теперь сделка честно пропускается.
             decimal riskAmount = 73m * 0.02m; // 1.46
             decimal price = 63483.61m; // BTCUSDC
             decimal stepSize = 0.00001m;
@@ -53,10 +54,8 @@ namespace BinanceBotWpf.Tests
 
             var (qty, result) = RiskCalculator.CalculatePositionQuantity (riskAmount, price, stepSize, minQty, currentBalance);
 
-            Assert.Equal (RiskCalculator.QuantityResult.Ok, result);
-            Assert.True (qty > 0, "Количество должно быть поднято до минимального ордера, а не остаться нулевым");
-            Assert.True (qty * price >= 5m, "Итоговая стоимость ордера должна покрывать минимальный notional биржи");
-            Assert.True (qty * price <= balance, "Ордер не должен превышать доступный баланс");
+            Assert.Equal (RiskCalculator.QuantityResult.BelowMinNotionalWithinRiskLimit, result);
+            Assert.Equal (0m, qty);
         }
 
         [Fact]
@@ -159,6 +158,30 @@ namespace BinanceBotWpf.Tests
             // Допуск на погрешность decimal-арифметики
             Assert.True (remainder < 0.0000001m || stepSize - remainder < 0.0000001m,
                 $"Количество {qty} не кратно шагу лота {stepSize}");
+        }
+    
+        [Fact]
+        public void CalculatePositionQuantityFromRisk_SizesByLossBudgetOverStopDistance()
+        {
+            // Баланс 1000, бюджет убытка 10 (1%), вход 100, стоп 98 (дистанция 2):
+            // qty = 10/2 = 5, нотионал 500 капается 25% баланса = 250 -> qty 2.5
+            var (qty, result) = RiskCalculator.CalculatePositionQuantityFromRisk (
+                riskBudget: 10m, entryPrice: 100m, stopPrice: 98m,
+                stepSize: 0.001m, minQty: 0.001m, currentBalance: 1000m);
+            Assert.Equal (RiskCalculator.QuantityResult.Ok, result);
+            Assert.Equal (2.5m, qty);
+        }
+
+        [Fact]
+        public void CalculatePositionQuantityFromRisk_SmallBalance_SkipsBelowMinNotional()
+        {
+            // Баланс 22, бюджет 1% = 0.22, стоп 1%: нотионал по риску 22, кап 25% = 5.5
+            // ниже MIN_NOTIONAL 6 -> пропуск, а не подъём до минимума.
+            var (qty, result) = RiskCalculator.CalculatePositionQuantityFromRisk (
+                riskBudget: 0.22m, entryPrice: 0.12m, stopPrice: 0.1188m,
+                stepSize: 0.1m, minQty: 0.1m, currentBalance: 22m);
+            Assert.Equal (RiskCalculator.QuantityResult.BelowMinNotionalWithinRiskLimit, result);
+            Assert.Equal (0m, qty);
         }
     }
 }
