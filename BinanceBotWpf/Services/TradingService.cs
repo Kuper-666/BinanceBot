@@ -201,6 +201,14 @@ namespace BinanceBotWpf.Services
                 _strategy.SetNewsSentinel (newsSentinel, newsEnabled);
                 _ui?.AddLog ($"📰 Эшелон 3 (NewsSentinel): {( newsEnabled ? "включён" : "выключен" )}");
 
+                // Ablation-флаги эшелонов и режим сигналов из TradingSettings (UI):
+                // без этого переключение *Enabled в настройках на стратегию не влияло.
+                if (_tradingSettings != null)
+                {
+                    _strategy.ApplySettings (_tradingSettings);
+                    _ui?.AddLog ($"🧪 Режим сигналов: {_tradingSettings.SignalRegimeMode}, эшелоны AD={_tradingSettings.AdaptiveAgentEnabled} SV={_tradingSettings.SignalValidatorEnabled} NS={_tradingSettings.NewsSentinelEnabled}");
+                }
+
                 // Объёмный фильтр
                 bool requireVol = _tradingSettings?.RequireVolumeConfirmation ?? true;
                 decimal minVolRatio = _tradingSettings?.MinVolumeRatio ?? 0.8m;

@@ -17,6 +17,14 @@ namespace BinanceBotWpf.Services.Strategies
         private DateTime _lastCalculation = DateTime.MinValue;
         private readonly TimeSpan _cooldown = TimeSpan.FromMinutes (5);
 
+        // Отпечаток ряда свечей, для которого посчитан кэш. Один экземпляр агента
+        // обслуживает все пары, а символа в BinanceKline нет: без отпечатка cooldown
+        // отдавал фактор/режим предыдущей пары следующей, что ломало и торговлю,
+        // и ablation-сравнения эшелона.
+        private int _lastKlineCount = -1;
+        private DateTime _lastKlineOpenTime = DateTime.MinValue;
+        private decimal _lastClosesSum = 0m;
+
         public decimal AdaptiveFactor => _lastAdaptiveFactor;
 
         public AdaptiveAgent(Action<string> logger, decimal slMultiplier = 0.4m, decimal periodMultiplier = 0.3m)
@@ -38,7 +46,18 @@ namespace BinanceBotWpf.Services.Strategies
                 return result;
             }
 
-            if (DateTime.UtcNow - _lastCalculation < _cooldown)
+            // Кэш cooldown действителен только для того же ряда свечей (та же пара и
+            // тот же набор баров): совпадение числа свечей, времени последней свечи и
+            // суммы закрытий без последней свечи. Последняя свеча ещё формируется и
+            // её close меняется каждый опрос, поэтому в отпечаток она не входит —
+            // троттлинг пересчёта внутри одной свечи для одной пары сохраняется.
+            decimal closesSum = klines.Take (klines.Count - 1).Sum (k => k.Close);
+            DateTime lastOpenTime = klines[klines.Count - 1].OpenTime;
+            bool sameSeries = klines.Count == _lastKlineCount
+                && lastOpenTime == _lastKlineOpenTime
+                && closesSum == _lastClosesSum;
+
+            if (sameSeries && DateTime.UtcNow - _lastCalculation < _cooldown)
             {
                 result.Factor = _lastAdaptiveFactor;
                 result.LsmaWindowMultiplier = _lastLsmaMultiplier;
@@ -99,6 +118,9 @@ namespace BinanceBotWpf.Services.Strategies
             _lastSlMultiplier = result.SlMultiplier;
             _lastRegime = result.Regime;
             _lastCalculation = DateTime.UtcNow;
+            _lastKlineCount = klines.Count;
+            _lastKlineOpenTime = lastOpenTime;
+            _lastClosesSum = closesSum;
 
             _logger?.Invoke ($"🔧 AdaptiveAgent: factor={factor:F3} (ATR={atrRatio:F2}x, Vol={volumeChange:F2}x, σ={priceVolatility:F4}, ADX={adx:F1}) regime={result.Regime}");
 

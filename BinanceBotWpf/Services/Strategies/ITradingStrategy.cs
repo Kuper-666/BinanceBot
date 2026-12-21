@@ -17,6 +17,7 @@ namespace BinanceBotWpf.Services.Strategies
         void SetSignalValidator(SignalValidator validator, bool enabled);
         void SetNewsSentinel(NewsSentinel sentinel, bool enabled);
         void SetVolumeFilter(bool requireConfirmation, decimal minRatio);
+        void ApplySettings(TradingSettings settings);
 
         Task<(TradeAction Action, string Reason, Dictionary<string, decimal> Indicators)>
             AnalyzeAsync(string symbol, List<BinanceKline> klines);

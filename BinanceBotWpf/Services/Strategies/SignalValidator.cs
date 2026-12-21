@@ -74,6 +74,8 @@ namespace BinanceBotWpf.Services.Strategies
 
         public ValidationResult Validate(SignalValidationInput input)
         {
+            // ONNX-путь получает вход как есть: нормировка MACD на цену сделана только
+            // в эвристике, менять распределение фич обученной модели здесь нельзя.
             if (_modelLoaded && _onnxModel != null)
             {
                 return ValidateWithOnnx (input);
@@ -104,20 +106,40 @@ namespace BinanceBotWpf.Services.Strategies
 
         private ValidationResult ValidateHeuristic(SignalValidationInput input)
         {
+            // Все пороги здесь относительные (доли цены / отношения), а не абсолютные:
+            // абсолютный порог MACD |hist| > 0.001 для BTC срабатывал всегда, а для
+            // дешёвых монет (ADA ~0.1) — почти никогда. RSI/VolumeRatio/AtrPercent/
+            // BbWidth безразмерны по построению (BbWidth в стратегии считается как
+            // (upper-lower)/price, AtrPercent — как atr/price).
             float confidence = 0.5f;
             bool riskFlag = false;
             int positiveFactors = 0;
             int totalFactors = 0;
 
+            // RSI оцениваем направленно, в согласии со стратегией: она специально
+            // генерирует покупки при RSI<30 и продажи при RSI>70, поэтому штрафовать
+            // покупку за RSI<_rsiLow (как раньше) — значит вето на собственный сигнал.
+            // Штрафуется только вход против экстрима: покупка в перекупленности и
+            // продажа в перепроданности («погоня за ценой»).
             totalFactors++;
-            if (input.Rsi > _rsiLow && input.Rsi < _rsiHigh)
+            bool rsiExtremeAligned = ( input.SignalDirection == 1 && input.Rsi <= _rsiLow )
+                || ( input.SignalDirection == -1 && input.Rsi >= _rsiHigh );
+            bool rsiExtremeAgainst = ( input.SignalDirection == 1 && input.Rsi >= _rsiHigh )
+                || ( input.SignalDirection == -1 && input.Rsi <= _rsiLow );
+            if (rsiExtremeAligned)
             {
                 positiveFactors++;
                 confidence += 0.1f;
             }
-            else
+            else if (rsiExtremeAgainst)
             {
                 confidence -= 0.1f;
+            }
+            else
+            {
+                // Нейтральная зона: сигнал стратегии не противоречит, но и не усилен.
+                positiveFactors++;
+                confidence += 0.05f;
             }
 
             totalFactors++;
@@ -144,19 +166,29 @@ namespace BinanceBotWpf.Services.Strategies
                 confidence -= 0.2f;
             }
 
+            // MACD нормируем на цену: hist/price — безразмерная доля, одинаковая
+            // шкала для BTC и для ADA. Полный вес фактора при |hist| >= 0.01% цены
+            // (тот же относительный порог, что в TradingStrategy), дальше вес
+            // убывает пропорционально, а не обрывается ступенькой: знак гистограммы
+            // учитывается всегда, величина — по силе импульса.
             totalFactors++;
-            if (Math.Abs (input.MacdHistogram) > 0.001f)
+            float macdRelative = input.Price > 0 ? input.MacdHistogram / input.Price : 0f;
+            float macdStrength = Math.Clamp (Math.Abs (macdRelative) / 0.0001f, 0f, 1f);
+            if (macdStrength > 0f)
             {
                 bool macdAligns = ( input.SignalDirection == 1 && input.MacdHistogram > 0 ) ||
                                   ( input.SignalDirection == -1 && input.MacdHistogram < 0 );
                 if (macdAligns)
                 {
-                    positiveFactors++;
-                    confidence += 0.1f;
+                    if (macdStrength >= 0.5f)
+                    {
+                        positiveFactors++;
+                    }
+                    confidence += 0.1f * macdStrength;
                 }
                 else
                 {
-                    confidence -= 0.1f;
+                    confidence -= 0.1f * macdStrength;
                 }
             }
 
