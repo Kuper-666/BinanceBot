@@ -377,6 +377,8 @@ namespace BinanceBotWpf.Services
                     {
                         if (_isRunning)
                         {
+                            // Сверка pending-ордеров: fill-учёт и отмена по TTL.
+                            await _orderExecutor.ReconcilePendingOrdersAsync ();
                             var toClose = await _positionProtector.CheckAndProtectAsync (GetCurrentPrice, async (sym) =>
                             {
                                 if (_futuresClient != null)

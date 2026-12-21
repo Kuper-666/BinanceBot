@@ -22,6 +22,7 @@ namespace BinanceBotWpf.Exchange
         Task<JObject> PlaceLimitOrder(string symbol, string side, decimal quantity, decimal price);
         Task<JObject> PlaceOcoOrder(string symbol, decimal quantity, decimal stopPrice, decimal limitPrice);
         Task<bool> CancelOrder(string symbol, long orderId);
+        Task<JObject> GetOrderAsync(string symbol, long orderId);
         Task<bool> CancelOcoOrder(string symbol, long orderListId);
         Task<List<JObject>> GetAllOrdersAsync(string symbol, long startTime = 0, long endTime = 0, int limit = 500);
         Task<decimal> GetStepSizeAsync(string symbol);

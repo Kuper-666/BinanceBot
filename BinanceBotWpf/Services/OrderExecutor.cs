@@ -4,6 +4,7 @@ using BinanceBotWpf.ViewModels;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -11,6 +12,16 @@ namespace BinanceBotWpf.Services
 {
     /// <summary>
     /// Handles buy and sell order execution with cooldown management.
+    ///
+    /// Учёт ведётся по фактическому исполнению (fill), а не по выставлению
+    /// лимитного ордера: позиция создаётся/закрывается только когда биржа
+    /// подтвердила исполнение (status FILLED / PARTIALLY_FILLED, executedQty,
+    /// средняя цена из cummulativeQuoteQty / executedQty). Неисполненные
+    /// ордера лежат в реестре pending и сверяются в ReconcilePendingOrdersAsync
+    /// (вызывается из ProtectorLoop TradingService каждые ~10 секунд):
+    /// по истечении TTL ордер отменяется, частично исполненная часть
+    /// учитывается, позиция при отменённой продаже возвращается в учёт
+    /// (она и не удалялась до fill).
     /// </summary>
     public class OrderExecutor
     {
@@ -30,6 +41,39 @@ namespace BinanceBotWpf.Services
 
         public int BuyCooldownMinutes { get; set; } = 15;
         public int MaxTradesPerHour { get; set; } = 3;
+
+        /// <summary>TTL лимитного ордера на вход: неисполненный за это время отменяется.</summary>
+        public TimeSpan BuyOrderTtl { get; set; } = TimeSpan.FromMinutes (30);
+
+        /// <summary>TTL лимитного ордера на выход: продажа агрессивная, ждать долго нельзя.</summary>
+        public TimeSpan SellOrderTtl { get; set; } = TimeSpan.FromMinutes (5);
+
+        /// <summary>Сколько ждать немедленного исполнения после выставления ордера.</summary>
+        public TimeSpan ImmediateFillWait { get; set; } = TimeSpan.FromSeconds (10);
+
+        private class PendingOrder
+        {
+            public string Symbol;
+            public long OrderId;
+            public string Side; // BUY / SELL
+            public decimal RequestedQty;
+            public decimal LimitPrice;
+            public DateTime PlacedAtUtc;
+            public decimal AccountedExecutedQty; // уже учтённая часть исполнения
+            // Для BUY: параметры будущей позиции
+            public decimal StopLossPrice;
+            public decimal TakeProfitPrice;
+            public decimal RiskAmount;
+            public decimal RiskPercent;
+            public decimal RiskRewardRatio;
+            // Для SELL: снимок позиции на момент выставления
+            public decimal EntryPrice;
+            public DateTime OpenTime;
+            public string Reason;
+        }
+
+        private readonly Dictionary<long, PendingOrder> _pendingOrders = new ();
+        private readonly object _pendingLock = new ();
 
         public OrderExecutor(
             BinanceClient client,
@@ -99,9 +143,250 @@ namespace BinanceBotWpf.Services
             return 0m;
         }
 
+        private bool HasPendingOrder(string symbol, string side)
+        {
+            lock (_pendingLock)
+            {
+                foreach (PendingOrder pending in _pendingOrders.Values)
+                {
+                    if (pending.Symbol == symbol && pending.Side == side)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static decimal ParseDecimal(JObject obj, string field)
+        {
+            if (obj == null || obj[field] == null) return 0m;
+            decimal value;
+            if (decimal.TryParse (obj[field].ToString (), NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                return value;
+            return 0m;
+        }
+
+        private static long ParseOrderId(JObject order)
+        {
+            if (order == null || order["orderId"] == null) return 0;
+            long id;
+            if (long.TryParse (order["orderId"].ToString (), out id))
+                return id;
+            return 0;
+        }
+
+        /// <summary>
+        /// Короткое ожидание немедленного исполнения: опрашивает статус ордера,
+        /// пока он не станет терминальным или не истечёт ImmediateFillWait.
+        /// Возвращает последний известный объект ордера (может быть NEW).
+        /// </summary>
+        private async Task<JObject> WaitForFillAsync(string symbol, long orderId, JObject initialOrder)
+        {
+            JObject current = initialOrder;
+            DateTime deadline = DateTime.UtcNow + ImmediateFillWait;
+            while (DateTime.UtcNow < deadline)
+            {
+                string status = current?["status"]?.ToString () ?? "";
+                if (status == "FILLED" || status == "CANCELED" || status == "EXPIRED" || status == "REJECTED")
+                    return current;
+                if (orderId <= 0)
+                    return current;
+
+                await Task.Delay (2000);
+                JObject fetched = await _client.GetOrderAsync (symbol, orderId);
+                if (fetched != null)
+                    current = fetched;
+            }
+            return current;
+        }
+
+        /// <summary>
+        /// Учитывает вновь исполненную часть pending-ордера. Вызывается и при
+        /// немедленном исполнении, и из reconciliation. Идемпотентно по
+        /// AccountedExecutedQty: повторный вызов с тем же executedQty ничего не делает.
+        /// </summary>
+        private async Task ApplyFillAsync(PendingOrder pending, JObject orderState)
+        {
+            decimal executedQty = ParseDecimal (orderState, "executedQty");
+            decimal quoteQty = ParseDecimal (orderState, "cummulativeQuoteQty");
+            decimal deltaQty = executedQty - pending.AccountedExecutedQty;
+            if (deltaQty <= 0)
+                return;
+
+            decimal avgPrice = executedQty > 0 && quoteQty > 0
+                ? quoteQty / executedQty
+                : pending.LimitPrice;
+            pending.AccountedExecutedQty = executedQty;
+
+            if (pending.Side == "BUY")
+            {
+                OpenPosition pos;
+                if (_positionManager.TryGet (pending.Symbol, out pos) && pos.Quantity > 0)
+                {
+                    // Докупка к существующей позиции: средневзвешенная цена входа.
+                    decimal totalQty = pos.Quantity + deltaQty;
+                    pos.EntryPrice = ( pos.EntryPrice * pos.Quantity + avgPrice * deltaQty ) / totalQty;
+                    pos.Quantity = totalQty;
+                    pos.HighestPrice = Math.Max (pos.HighestPrice, avgPrice);
+                    pos.HighestPriceSinceOpen = Math.Max (pos.HighestPriceSinceOpen, avgPrice);
+                }
+                else
+                {
+                    pos = new OpenPosition
+                    {
+                        Symbol = pending.Symbol,
+                        Quantity = deltaQty,
+                        EntryPrice = avgPrice,
+                        OpenTime = DateTime.UtcNow,
+                        StopLossPrice = pending.StopLossPrice,
+                        TakeProfitPrice = pending.TakeProfitPrice,
+                        HighestPrice = avgPrice,
+                        HighestPriceSinceOpen = avgPrice,
+                        OcoOrderListId = 0
+                    };
+                }
+                await _positionManager.AddOrUpdateAsync (pending.Symbol, pos);
+                _ui?.AddLog ($"✅ Исполнена покупка {deltaQty} {pending.Symbol} по средней {avgPrice:F4} (ордер {pending.OrderId})");
+                _ui?.UpdatePositionsStatus (_positionManager.Count, _ui?.MaxConcurrentTrades ?? 3, _positionManager.GetSymbols ());
+                await _sendNotification ($"🟢 <b>ПОКУПКА ИСПОЛНЕНА</b>\n" +
+                    $"📊 {pending.Symbol}\n" +
+                    $"💵 Средняя цена: {avgPrice:F4}\n" +
+                    $"📦 Количество: {deltaQty}\n" +
+                    $"🛡 SL: {pending.StopLossPrice:F4}\n" +
+                    $"🎯 TP: {pending.TakeProfitPrice:F4}\n" +
+                    $"⚖️ Бюджет убытка: {pending.RiskAmount:F2} USDC ({pending.RiskPercent:P2})");
+            }
+            else
+            {
+                decimal fee = TradeCosts.Fees (pending.EntryPrice, avgPrice, deltaQty);
+                decimal pnl = TradeCosts.NetPnL (pending.EntryPrice, avgPrice, deltaQty);
+                decimal pnlPct = TradeCosts.NetPnLPercent (pending.EntryPrice, avgPrice, deltaQty);
+
+                _ui?.AddLog ($"✅ Исполнена продажа {deltaQty} {pending.Symbol} по средней {avgPrice:F4}: PnL {pnl:F2} ({pnlPct:F2}%), комиссия {fee:F2}");
+
+                TradeLog trade = new TradeLog
+                {
+                    Symbol = pending.Symbol,
+                    EntryPrice = pending.EntryPrice,
+                    ExitPrice = avgPrice,
+                    Quantity = deltaQty,
+                    PnL = pnl,
+                    PnLPercent = pnlPct,
+                    OpenTime = pending.OpenTime,
+                    CloseTime = DateTime.UtcNow,
+                    Reason = pending.Reason,
+                    Duration = DateTime.UtcNow - pending.OpenTime,
+                    Action = "SELL_CLOSE"
+                };
+                _ui?.AddTradeToHistory (trade);
+                _riskManager.RecordTrade (pnl);
+
+                OpenPosition pos;
+                if (_positionManager.TryGet (pending.Symbol, out pos))
+                {
+                    pos.Quantity -= deltaQty;
+                    if (pos.Quantity <= 0.000001m)
+                    {
+                        await _positionManager.RemoveAsync (pending.Symbol);
+                    }
+                    else
+                    {
+                        await _positionManager.AddOrUpdateAsync (pending.Symbol, pos);
+                        _ui?.AddLog ($"{pending.Symbol}: продано частично, в позиции осталось {pos.Quantity}");
+                    }
+                }
+                _ui?.UpdatePositionsStatus (_positionManager.Count, _ui?.MaxConcurrentTrades ?? 3, _positionManager.GetSymbols ());
+
+                string emoji = pnl >= 0 ? "🟢" : "🔴";
+                string pnlSign = pnl >= 0 ? "+" : "";
+                string pnlPctSign = pnlPct >= 0 ? "+" : "";
+                await _sendNotification ($"{emoji} <b>ПРОДАЖА ИСПОЛНЕНА</b>\n" +
+                    $"📊 {pending.Symbol}\n" +
+                    $"💵 Вход: {pending.EntryPrice:F4} → Выход: {avgPrice:F4}\n" +
+                    $"📦 Количество: {deltaQty}\n" +
+                    $"📈 PnL: {pnlSign}{pnl:F2} USDC ({pnlPctSign}{pnlPct:F2}%)");
+            }
+        }
+
+        /// <summary>
+        /// Сверка pending-ордеров с биржей: учитывает исполнения, отменяет
+        /// ордера старше TTL (BuyOrderTtl / SellOrderTtl) и убирает терминальные
+        /// из реестра. Позиция при отменённой/истёкшей продаже остаётся в учёте.
+        /// Вызывать периодически (ProtectorLoop, ~10 секунд).
+        /// </summary>
+        public async Task ReconcilePendingOrdersAsync()
+        {
+            List<PendingOrder> snapshot = new List<PendingOrder> ();
+            lock (_pendingLock)
+            {
+                snapshot.AddRange (_pendingOrders.Values);
+            }
+            if (snapshot.Count == 0)
+                return;
+
+            foreach (PendingOrder pending in snapshot)
+            {
+                try
+                {
+                    JObject state = await _client.GetOrderAsync (pending.Symbol, pending.OrderId);
+                    if (state == null)
+                        continue;
+
+                    string status = state["status"]?.ToString () ?? "";
+                    await ApplyFillAsync (pending, state);
+
+                    bool terminal = status == "FILLED" || status == "CANCELED" || status == "EXPIRED" || status == "REJECTED";
+                    if (terminal)
+                    {
+                        lock (_pendingLock)
+                        {
+                            _pendingOrders.Remove (pending.OrderId);
+                        }
+                        if (status != "FILLED" && pending.Side == "SELL")
+                            _ui?.AddLog ($"⚠️ {pending.Symbol}: ордер продажи {pending.OrderId} {status}, позиция возвращена в учёт (остаток не продан)");
+                        continue;
+                    }
+
+                    TimeSpan ttl = pending.Side == "BUY" ? BuyOrderTtl : SellOrderTtl;
+                    if (DateTime.UtcNow - pending.PlacedAtUtc > ttl)
+                    {
+                        _ui?.AddLog ($"⏰ {pending.Symbol}: ордер {pending.Side} {pending.OrderId} старше TTL ({ttl.TotalMinutes:F0} мин), отменяю");
+                        bool canceled = await _client.CancelOrder (pending.Symbol, pending.OrderId);
+                        JObject finalState = await _client.GetOrderAsync (pending.Symbol, pending.OrderId);
+                        if (finalState != null)
+                        {
+                            await ApplyFillAsync (pending, finalState);
+                            string finalStatus = finalState["status"]?.ToString () ?? "";
+                            if (finalStatus == "FILLED" || finalStatus == "CANCELED" || finalStatus == "EXPIRED" || finalStatus == "REJECTED")
+                            {
+                                lock (_pendingLock)
+                                {
+                                    _pendingOrders.Remove (pending.OrderId);
+                                }
+                                if (pending.Side == "SELL" && finalStatus != "FILLED")
+                                    _ui?.AddLog ($"⚠️ {pending.Symbol}: продажа по TTL отменена, позиция остаётся в учёте и будет защищаться стопом/сигналом повторно");
+                                continue;
+                            }
+                        }
+                        if (!canceled)
+                            _ui?.AddLog ($"⚠️ {pending.Symbol}: не удалось отменить ордер {pending.OrderId} по TTL, повторю на следующей сверке");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _ui?.AddLog ($"⚠️ Сверка ордера {pending.OrderId} ({pending.Symbol}): {ex.Message}");
+                }
+            }
+        }
+
         public async Task ExecuteBuyAsync(string symbol, Dictionary<string, decimal> indicators, decimal currentBalance)
         {
             if (!indicators.ContainsKey ("price")) return;
+
+            if (HasPendingOrder (symbol, "BUY"))
+            {
+                _ui?.AddLog ($"{symbol}: BUY пропущен — уже есть неисполненный ордер на вход, ждём fill или TTL");
+                return;
+            }
 
             decimal price = indicators["price"];
             decimal rsi = indicators.ContainsKey ("rsi") ? indicators["rsi"] : 50;
@@ -119,45 +404,15 @@ namespace BinanceBotWpf.Services
 
             decimal riskPerTrade = aiRisk.RiskPerTradePercent;
             decimal riskRewardRatio = aiRisk.RiskRewardRatio;
-            decimal riskAmount = RiskCalculator.CalculateRiskAmount (currentBalance, riskPerTrade);
+            // Бюджет убытка на сделку, а не сумма сделки.
+            decimal riskBudget = RiskCalculator.CalculateRiskAmount (currentBalance, riskPerTrade);
 
-            (decimal stepSize, decimal minQty) = await _client.GetLotSizeAsync (symbol);
-            (decimal qty, RiskCalculator.QuantityResult qtyResult) = RiskCalculator.CalculatePositionQuantity (riskAmount, price, stepSize, minQty, currentBalance);
-
-            decimal symbolMinNotional = await _client.GetMinNotionalAsync (symbol);
-            decimal notional = qty * price;
-            if (notional < symbolMinNotional)
-            {
-                decimal minQtyForNotional = Math.Ceiling (symbolMinNotional / price / stepSize) * stepSize;
-                if (minQtyForNotional * price <= currentBalance)
-                {
-                    qty = minQtyForNotional;
-                    notional = qty * price;
-                    qtyResult = RiskCalculator.QuantityResult.Ok;
-                    _ui?.AddLog ($"{symbol}: поднято до {qty} ({notional:F2} USDC) для MIN_NOTIONAL ({symbolMinNotional} USDC)");
-                }
-                else
-                {
-                    _ui?.AddLog ($"{symbol}: BUY пропущен — {currentBalance:F2} USDC < MIN_NOTIONAL ({symbolMinNotional} USDC)");
-                    return;
-                }
-            }
-
-            switch (qtyResult)
-            {
-                case RiskCalculator.QuantityResult.InsufficientBalanceForMinNotional:
-                    _ui?.AddLog ($"{symbol}: BUY проигнорирован — баланс {currentBalance:F2} USDC ниже минимального ордера");
-                    return;
-                case RiskCalculator.QuantityResult.ZeroQuantityAfterRounding:
-                    _ui?.AddLog ($"{symbol}: BUY проигнорирован — нулевое количество после округления");
-                    return;
-                case RiskCalculator.QuantityResult.ExceedsAvailableBalance:
-                    _ui?.AddLog ($"{symbol}: BUY проигнорирован — ордер превышает доступный баланс {currentBalance:F2} USDC");
-                    return;
-            }
-
-            if (qty * price > riskAmount * 1.01m)
-                _ui?.AddLog ($"{symbol}: риск {riskAmount:F2} USDC ниже минимального ордера, сумма поднята до {qty * price:F2} USDC");
+            decimal adaptiveSlMult = indicators.ContainsKey ("adaptiveSlMultiplier") ? indicators["adaptiveSlMultiplier"] : 1.0m;
+            decimal slPct = aiRisk.StopLossPercent * adaptiveSlMult;
+            // Адаптивный множитель расширяет только стоп; TP считается от исходного
+            // процента, чтобы защита не отодвигала цель.
+            decimal slPrice = price * ( 1 - slPct );
+            decimal tpPrice = price * ( 1 + aiRisk.TakeProfitPercent );
 
             if (aiRisk.TakeProfitPercent < 0.004m)
             {
@@ -165,11 +420,32 @@ namespace BinanceBotWpf.Services
                 return;
             }
 
+            (decimal stepSize, decimal minQty) = await _client.GetLotSizeAsync (symbol);
+            decimal symbolMinNotional = await _client.GetMinNotionalAsync (symbol);
+            (decimal qty, RiskCalculator.QuantityResult qtyResult) = RiskCalculator.CalculatePositionQuantityFromRisk (
+                riskBudget, price, slPrice, stepSize, minQty, currentBalance, symbolMinNotional);
+
+            switch (qtyResult)
+            {
+                case RiskCalculator.QuantityResult.InsufficientBalanceForMinNotional:
+                    _ui?.AddLog ($"{symbol}: BUY пропущен — баланс {currentBalance:F2} USDC ниже минимального ордера {symbolMinNotional} USDC");
+                    return;
+                case RiskCalculator.QuantityResult.BelowMinNotionalWithinRiskLimit:
+                    _ui?.AddLog ($"{symbol}: BUY пропущен — позиция по бюджету убытка {riskBudget:F2} USDC при стопе {slPct:P2} ниже MIN_NOTIONAL {symbolMinNotional} USDC; до минимума не поднимаем, риск не превышаем");
+                    return;
+                case RiskCalculator.QuantityResult.ZeroQuantityAfterRounding:
+                    _ui?.AddLog ($"{symbol}: BUY пропущен — нулевое количество после округления");
+                    return;
+                case RiskCalculator.QuantityResult.ExceedsAvailableBalance:
+                    _ui?.AddLog ($"{symbol}: BUY пропущен — ордер превышает доступный баланс {currentBalance:F2} USDC");
+                    return;
+            }
+
             string cooldownMessage = null;
             string limitMessage = null;
             lock (_cooldownLock)
             {
-                var cooldown = TimeSpan.FromMinutes (BuyCooldownMinutes);
+                TimeSpan cooldown = TimeSpan.FromMinutes (BuyCooldownMinutes);
                 if (_lastBuyTime.TryGetValue (symbol, out DateTime lastTime) && DateTime.UtcNow - lastTime < cooldown)
                 {
                     cooldownMessage = $"{symbol}: BUY проигнорирован — кулдаун ({( cooldown - ( DateTime.UtcNow - lastTime ) ).TotalSeconds:F0} сек)";
@@ -193,19 +469,14 @@ namespace BinanceBotWpf.Services
                 return;
             }
 
-            decimal adaptiveSlMult = indicators.ContainsKey ("adaptiveSlMultiplier") ? indicators["adaptiveSlMultiplier"] : 1.0m;
-            decimal slPrice = price * ( 1 - aiRisk.StopLossPercent * adaptiveSlMult );
-            decimal tpPrice = price * ( 1 + aiRisk.TakeProfitPercent * adaptiveSlMult );
-            decimal slPct = aiRisk.StopLossPercent * adaptiveSlMult;
-
-            _ui?.AddLog ($"{symbol}: Риск={riskAmount:F2} ({riskPerTrade:P2}), SL={slPrice:F4} (-{slPct:P2}), TP={tpPrice:F4} (+{aiRisk.TakeProfitPercent:P2}), R/R 1:{riskRewardRatio:F1}");
+            _ui?.AddLog ($"{symbol}: бюджет убытка={riskBudget:F2} ({riskPerTrade:P2}), нотионал={qty * price:F2}, SL={slPrice:F4} (-{slPct:P2}), TP={tpPrice:F4} (+{aiRisk.TakeProfitPercent:P2}), R/R 1:{riskRewardRatio:F1}");
 
             decimal tickSize = await _client.GetTickSizeAsync (symbol);
             decimal limitPrice = price * 0.998m;
             if (tickSize > 0)
                 limitPrice = Math.Floor (limitPrice / tickSize) * tickSize;
 
-            _ui?.AddLog ($"Покупка {qty} {symbol} | лимит {limitPrice:F4} ( рынок {price:F4}, -0.2%)");
+            _ui?.AddLog ($"Ордер на покупку {qty} {symbol} | лимит {limitPrice:F4} ( рынок {price:F4}, -0.2%), TTL {BuyOrderTtl.TotalMinutes:F0} мин");
 
             JObject order = null;
             for (int attempt = 1; attempt <= 3; attempt++)
@@ -221,51 +492,63 @@ namespace BinanceBotWpf.Services
                 }
             }
 
-            if (order != null)
-            {
-                lock (_cooldownLock)
-                {
-                    _lastBuyTime[symbol] = DateTime.UtcNow;
-                    _recentTradeTimes.Add (DateTime.UtcNow);
-                }
-
-                OpenPosition pos = new OpenPosition
-                {
-                    Symbol = symbol,
-                    Quantity = qty,
-                    EntryPrice = limitPrice,
-                    OpenTime = DateTime.UtcNow,
-                    StopLossPrice = slPrice,
-                    TakeProfitPrice = tpPrice,
-                    HighestPrice = limitPrice,
-                    HighestPriceSinceOpen = limitPrice,
-                    OcoOrderListId = 0
-                };
-
-                await _positionManager.AddOrUpdateAsync (symbol, pos);
-                _ui?.AddLog ($"Куплено {qty} {symbol} | SL={slPrice:F4} TP={tpPrice:F4} | R/R 1:{riskRewardRatio:F1}");
-                _ui?.UpdatePositionsStatus (_positionManager.Count, _ui?.MaxConcurrentTrades ?? 3, _positionManager.GetSymbols ());
-
-                await _sendNotification ($"🟢 <b>ПОКУПКА</b>\n" +
-                    $"📊 {symbol}\n" +
-                    $"💵 Цена: {limitPrice:F4}\n" +
-                    $"📦 Количество: {qty}\n" +
-                    $"🛡 SL: {slPrice:F4} (-{slPct:P2})\n" +
-                    $"🎯 TP: {tpPrice:F4} (+{aiRisk.TakeProfitPercent:P2})\n" +
-                    $"⚖️ Риск: {riskAmount:F2} USDC ({riskPerTrade:P2})\n" +
-                    $"📐 R/R: 1:{riskRewardRatio:F1}");
-            }
-            else
+            if (order == null)
             {
                 _ui?.AddLog ($"❌ {symbol}: BUY ордер ОТКЛОНЁН биржей — {qty} @ {limitPrice:F4}. Кулдаун НЕ засчитан.");
+                return;
             }
+
+            lock (_cooldownLock)
+            {
+                _lastBuyTime[symbol] = DateTime.UtcNow;
+                _recentTradeTimes.Add (DateTime.UtcNow);
+            }
+
+            PendingOrder pending = new PendingOrder
+            {
+                Symbol = symbol,
+                OrderId = ParseOrderId (order),
+                Side = "BUY",
+                RequestedQty = qty,
+                LimitPrice = limitPrice,
+                PlacedAtUtc = DateTime.UtcNow,
+                AccountedExecutedQty = 0m,
+                StopLossPrice = slPrice,
+                TakeProfitPrice = tpPrice,
+                RiskAmount = riskBudget,
+                RiskPercent = riskPerTrade,
+                RiskRewardRatio = riskRewardRatio
+            };
+
+            JObject state = await WaitForFillAsync (symbol, pending.OrderId, order);
+            await ApplyFillAsync (pending, state);
+
+            string status = state?["status"]?.ToString () ?? "";
+            if (status == "FILLED" || status == "CANCELED" || status == "EXPIRED" || status == "REJECTED")
+            {
+                if (status != "FILLED")
+                    _ui?.AddLog ($"⚠️ {symbol}: ордер покупки {pending.OrderId} {status}, позиция создана только на исполненную часть");
+                return;
+            }
+
+            lock (_pendingLock)
+            {
+                _pendingOrders[pending.OrderId] = pending;
+            }
+            _ui?.AddLog ($"⏳ {symbol}: ордер покупки {pending.OrderId} выставлен и ждёт исполнения (TTL {BuyOrderTtl.TotalMinutes:F0} мин); позиция появится только после fill");
         }
 
         public async Task ExecuteSellAsync(string symbol, string reason = "Сигнал Продажа")
         {
             if (!_positionManager.TryGet (symbol, out OpenPosition pos)) return;
 
-            string asset = symbol.Replace ("USDC", "");
+            if (HasPendingOrder (symbol, "SELL"))
+            {
+                _ui?.AddLog ($"{symbol}: SELL пропущен — уже есть неисполненный ордер на выход, ждём fill или TTL");
+                return;
+            }
+
+            string asset = symbol.Replace ("USDC", "").Replace ("USDT", "");
             decimal price = GetCurrentPrice (symbol);
 
             decimal spotBalance = await _client.GetAccountBalanceAsync (asset);
@@ -289,7 +572,7 @@ namespace BinanceBotWpf.Services
 
                     if (earnPos != null)
                     {
-                        decimal earnAmount = decimal.Parse (earnPos["totalAmount"]?.ToString () ?? "0", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+                        decimal earnAmount = decimal.Parse (earnPos["totalAmount"]?.ToString () ?? "0", NumberStyles.Float, CultureInfo.InvariantCulture);
                         _ui?.AddLog ($"   В Earn: {earnAmount:F8} {asset}");
 
                         if (earnAmount > 0)
@@ -316,8 +599,9 @@ namespace BinanceBotWpf.Services
             decimal qtyToSell = Math.Min (pos.Quantity, spotBalance);
             if (qtyToSell <= 0.000001m)
             {
-                _ui?.AddLog ($"{symbol}: нет актива для продажи (ни на споте, ни в Earn)");
-                await _positionManager.RemoveAsync (symbol);
+                // Позицию НЕ удаляем: актив может быть заблокирован в другом
+                // ордере или Earn; удаление учёта прячет проблему.
+                _ui?.AddLog ($"⚠️ {symbol}: нет свободного актива для продажи (ни на споте, ни в Earn); позиция остаётся в учёте, нужна ручная сверка");
                 return;
             }
 
@@ -327,29 +611,18 @@ namespace BinanceBotWpf.Services
                 qtyToSell = Math.Floor (qtyToSell / stepSize) * stepSize;
                 if (qtyToSell <= 0)
                 {
-                    _ui?.AddLog ($"{symbol}: на споте {spotBalance} {asset} (позиция {pos.Quantity}), недостаточно для продажи (шаг лота {stepSize}). Удаляю застрявшую позицию.");
-                    await _positionManager.RemoveAsync (symbol);
+                    _ui?.AddLog ($"⚠️ {symbol}: на споте {spotBalance} {asset} (позиция {pos.Quantity}), недостаточно для продажи (шаг лота {stepSize}); позиция остаётся в учёте");
                     return;
                 }
             }
 
             decimal symbolMinNotional = await _client.GetMinNotionalAsync (symbol);
-            decimal sellNotional = qtyToSell * price;
-            if (sellNotional < symbolMinNotional)
+            if (qtyToSell * price < symbolMinNotional)
             {
-                decimal minQtyForNotional = Math.Ceiling (symbolMinNotional / price / stepSize) * stepSize;
-                if (minQtyForNotional <= spotBalance)
-                {
-                    qtyToSell = minQtyForNotional;
-                    sellNotional = qtyToSell * price;
-                    _ui?.AddLog ($"{symbol}: продажа поднята до {qtyToSell} ({sellNotional:F2} USDC) для MIN_NOTIONAL ({symbolMinNotional} USDC)");
-                }
-                else
-                {
-                    _ui?.AddLog ($"{symbol}: SELL невозможен — на споте {spotBalance} {asset}, а минимум {minQtyForNotional} ({minQtyForNotional * price:F2} USDC). Удаляю позицию.");
-                    await _positionManager.RemoveAsync (symbol);
-                    return;
-                }
+                // Поднимать продажу выше размера позиции нельзя: продали бы чужой актив.
+                // Если на споте есть ещё актив сверх позиции — это не часть этой сделки.
+                _ui?.AddLog ($"⚠️ {symbol}: SELL невозможен — нотионал {qtyToSell * price:F2} USDC ниже MIN_NOTIONAL {symbolMinNotional} USDC; позиция остаётся в учёте (пыль, нужна ручная продажа/конвертация)");
+                return;
             }
 
             if (pos.OcoOrderListId != 0)
@@ -358,11 +631,13 @@ namespace BinanceBotWpf.Services
             }
 
             decimal tickSize = await _client.GetTickSizeAsync (symbol);
-            decimal limitPrice = price * 1.002m;
+            // Агрессивный лимит ниже рынка: выход по стопу/сигналу должен
+            // исполняться, а не висеть выше рынка. -0.2% — плата за гарантированный fill.
+            decimal limitPrice = price * 0.998m;
             if (tickSize > 0)
-                limitPrice = Math.Ceiling (limitPrice / tickSize) * tickSize;
+                limitPrice = Math.Floor (limitPrice / tickSize) * tickSize;
 
-            _ui?.AddLog ($"Продажа {qtyToSell} {symbol} | лимит {limitPrice:F4} ( рынок {price:F4}, +0.2%)");
+            _ui?.AddLog ($"Ордер на продажу {qtyToSell} {symbol} | лимит {limitPrice:F4} ( рынок {price:F4}, -0.2%), TTL {SellOrderTtl.TotalMinutes:F0} мин");
 
             JObject sellOrder = null;
             for (int attempt = 1; attempt <= 3; attempt++)
@@ -378,48 +653,42 @@ namespace BinanceBotWpf.Services
                 }
             }
 
-            if (sellOrder != null)
+            if (sellOrder == null)
             {
-                decimal fee = TradeCosts.Fees (pos.EntryPrice, limitPrice, qtyToSell);
-                decimal pnl = TradeCosts.NetPnL (pos.EntryPrice, limitPrice, qtyToSell);
-                decimal pnlPct = TradeCosts.NetPnLPercent (pos.EntryPrice, limitPrice, qtyToSell);
-
-                _ui?.AddLog ($"Закрыта {symbol}: PnL {pnl:F2} ({pnlPct:F2}%), комиссия {fee:F2}");
-
-                TradeLog trade = new TradeLog
-                {
-                    Symbol = symbol,
-                    EntryPrice = pos.EntryPrice,
-                    ExitPrice = limitPrice,
-                    Quantity = qtyToSell,
-                    PnL = pnl,
-                    PnLPercent = pnlPct,
-                    OpenTime = pos.OpenTime,
-                    CloseTime = DateTime.UtcNow,
-                    Reason = reason,
-                    Duration = DateTime.UtcNow - pos.OpenTime,
-                    Action = "SELL_CLOSE"
-                };
-
-                _ui.AddTradeToHistory (trade);
-                _riskManager.RecordTrade (pnl);
-                await _positionManager.RemoveAsync (symbol);
-                _ui?.UpdatePositionsStatus (_positionManager.Count, _ui?.MaxConcurrentTrades ?? 3, _positionManager.GetSymbols ());
-
-                string emoji = pnl >= 0 ? "🟢" : "🔴";
-                string pnlSign = pnl >= 0 ? "+" : "";
-                string pnlPctSign = pnlPct >= 0 ? "+" : "";
-                await _sendNotification ($"{emoji} <b>ПРОДАЖА</b>\n" +
-                    $"📊 {symbol}\n" +
-                    $"💵 Вход: {pos.EntryPrice:F4} → Выход: {limitPrice:F4}\n" +
-                    $"📦 Количество: {qtyToSell}\n" +
-                    $"📈 PnL: {pnlSign}{pnl:F2} USDC ({pnlPctSign}{pnlPct:F2}%)\n" +
-                    $"⏱ Длительность: {( DateTime.UtcNow - pos.OpenTime ):hh\\:mm}");
+                _ui?.AddLog ($"❌ {symbol}: SELL ордер ОТКЛОНЁН биржей — {qtyToSell} @ {limitPrice:F4}; позиция остаётся в учёте");
+                return;
             }
-            else
+
+            PendingOrder pending = new PendingOrder
             {
-                _ui?.AddLog ($"❌ {symbol}: SELL ордер ОТКЛОНЁН биржей — {qtyToSell} @ {limitPrice:F4}");
+                Symbol = symbol,
+                OrderId = ParseOrderId (sellOrder),
+                Side = "SELL",
+                RequestedQty = qtyToSell,
+                LimitPrice = limitPrice,
+                PlacedAtUtc = DateTime.UtcNow,
+                AccountedExecutedQty = 0m,
+                EntryPrice = pos.EntryPrice,
+                OpenTime = pos.OpenTime,
+                Reason = reason
+            };
+
+            JObject state = await WaitForFillAsync (symbol, pending.OrderId, sellOrder);
+            await ApplyFillAsync (pending, state);
+
+            string status = state?["status"]?.ToString () ?? "";
+            if (status == "FILLED" || status == "CANCELED" || status == "EXPIRED" || status == "REJECTED")
+            {
+                if (status != "FILLED")
+                    _ui?.AddLog ($"⚠️ {symbol}: ордер продажи {pending.OrderId} {status}, непроданный остаток позиции остаётся в учёте");
+                return;
             }
+
+            lock (_pendingLock)
+            {
+                _pendingOrders[pending.OrderId] = pending;
+            }
+            _ui?.AddLog ($"⏳ {symbol}: ордер продажи {pending.OrderId} выставлен и ждёт исполнения (TTL {SellOrderTtl.TotalMinutes:F0} мин); позиция закроется только после fill");
         }
     }
 }

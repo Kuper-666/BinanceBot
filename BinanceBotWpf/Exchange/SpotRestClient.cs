@@ -621,6 +621,32 @@ namespace BinanceBotWpf.Exchange
             }
         }
 
+        /// <summary>Статус одного ордера (GET /api/v3/order): status, executedQty, cummulativeQuoteQty.</summary>
+        public async Task<JObject> GetOrderAsync(string symbol, long orderId)
+        {
+            string sym = NormalizeSymbol (symbol);
+            try
+            {
+                long timestamp = GetTimestamp ();
+                string query = $"symbol={sym}&orderId={orderId}&timestamp={timestamp}";
+                string signature = CreateSignature (query);
+                var request = new HttpRequestMessage (HttpMethod.Get, MakeUri ($"/api/v3/order?{query}&signature={signature}"));
+                var response = await SendWithRetryAsync (request);
+                string body = await response.Content.ReadAsStringAsync ();
+                if (response.IsSuccessStatusCode)
+                {
+                    return JObject.Parse (body);
+                }
+                Log ($"GetOrder error for {symbol} {orderId}: {body}");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log ($"GetOrder exception: {ex.Message}");
+                return null;
+            }
+        }
+
         public async Task<decimal> GetPriceAsync(string symbol)
         {
             if (_priceCache.TryGetValue (symbol, out var cached) && DateTime.UtcNow < cached.Expiry)

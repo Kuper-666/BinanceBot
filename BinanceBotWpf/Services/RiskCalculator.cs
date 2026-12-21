@@ -44,46 +44,62 @@ namespace BinanceBotWpf.Services
             Ok,
             InsufficientBalanceForMinNotional,
             ZeroQuantityAfterRounding,
-            ExceedsAvailableBalance
+            ExceedsAvailableBalance,
+            BelowMinNotionalWithinRiskLimit
         }
 
         /// <summary>
-        /// Чистая, легко тестируемая функция расчёта количества актива для покупки
-        /// с учётом минимального notional биржи и шага лота. Вынесена отдельно от
-        /// ExecuteBuy, чтобы её можно было покрыть юнит-тестами без мока биржевого клиента.
+        /// Размер позиции от бюджета убытка: qty = riskBudget / (entry - stop),
+        /// с капом нотионала долей баланса. Если результат ниже MIN_NOTIONAL —
+        /// сделка пропускается (BelowMinNotionalWithinRiskLimit), а не поднимается
+        /// до минимума ценой превышения риска. Чистая функция, тестируется без биржи.
         /// </summary>
-        public static (decimal Quantity, QuantityResult Result) CalculatePositionQuantity(
-     decimal riskAmount, decimal price, decimal stepSize, decimal minQty, decimal currentBalance, decimal minNotional = 6m)
+        public static (decimal Quantity, QuantityResult Result) CalculatePositionQuantityFromRisk(
+            decimal riskBudget, decimal entryPrice, decimal stopPrice, decimal stepSize, decimal minQty,
+            decimal currentBalance, decimal minNotional = 6m, decimal maxNotionalPercent = 0.25m)
         {
-            if (price <= 0 || stepSize <= 0 || minQty < 0)
+            if (entryPrice <= 0 || stepSize <= 0 || minQty < 0 || riskBudget <= 0)
                 return (0, QuantityResult.ZeroQuantityAfterRounding);
-
-            // 1. Сначала проверяем, хватит ли баланса хотя бы на минимальный нотионал
             if (currentBalance < minNotional)
                 return (0, QuantityResult.InsufficientBalanceForMinNotional);
 
-            // 2. Расчёт количества с учётом шага и минимального количества
-            decimal qty = Math.Floor (( riskAmount / price ) / stepSize) * stepSize;
-
-            if (qty < minQty)
-            {
-                qty = Math.Ceiling (minQty / stepSize) * stepSize;
-            }
-
-            // 3. Если сумма меньше минимального нотионала — поднимаем до него
-            if (qty * price < minNotional)
-            {
-                decimal minQtyByNotional = minNotional / price;
-                qty = Math.Ceiling (minQtyByNotional / stepSize) * stepSize;
-            }
-
-            if (qty <= 0)
+            decimal stopDistance = entryPrice - stopPrice;
+            if (stopDistance <= 0)
                 return (0, QuantityResult.ZeroQuantityAfterRounding);
 
-            // 4. Финальная проверка: не превышает ли сумма доступный баланс
+            decimal qtyByRisk = riskBudget / stopDistance;
+            decimal maxNotional = currentBalance * Math.Clamp (maxNotionalPercent, 0.01m, 1m);
+            decimal qtyByNotionalCap = maxNotional / entryPrice;
+            decimal qtyRaw = Math.Min (qtyByRisk, qtyByNotionalCap);
+            decimal qty = Math.Floor (qtyRaw / stepSize) * stepSize;
+
+            if (qty < minQty || qty * entryPrice < minNotional)
+                return (0, QuantityResult.BelowMinNotionalWithinRiskLimit);
+            if (qty * entryPrice > currentBalance)
+                return (0, QuantityResult.ExceedsAvailableBalance);
+            return (qty, QuantityResult.Ok);
+        }
+
+        /// <summary>
+        /// Устаревший расчёт, где riskAmount трактовался как сумма сделки и
+        /// принудительно поднимался до MIN_NOTIONAL. Оставлен только для
+        /// совместимости вызовов вне основного флоу; новая логика —
+        /// CalculatePositionQuantityFromRisk. Здесь подъём до минимума убран:
+        /// ниже MIN_NOTIONAL возвращается BelowMinNotionalWithinRiskLimit.
+        /// </summary>
+        public static (decimal Quantity, QuantityResult Result) CalculatePositionQuantity(
+            decimal riskAmount, decimal price, decimal stepSize, decimal minQty, decimal currentBalance, decimal minNotional = 6m)
+        {
+            if (price <= 0 || stepSize <= 0 || minQty < 0)
+                return (0, QuantityResult.ZeroQuantityAfterRounding);
+            if (currentBalance < minNotional)
+                return (0, QuantityResult.InsufficientBalanceForMinNotional);
+
+            decimal qty = Math.Floor (( riskAmount / price ) / stepSize) * stepSize;
+            if (qty < minQty || qty * price < minNotional)
+                return (0, QuantityResult.BelowMinNotionalWithinRiskLimit);
             if (qty * price > currentBalance)
                 return (0, QuantityResult.ExceedsAvailableBalance);
-
             return (qty, QuantityResult.Ok);
         }
 
