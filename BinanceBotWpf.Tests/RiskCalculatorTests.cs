@@ -159,7 +159,7 @@ namespace BinanceBotWpf.Tests
             Assert.True (remainder < 0.0000001m || stepSize - remainder < 0.0000001m,
                 $"Количество {qty} не кратно шагу лота {stepSize}");
         }
-    
+
         [Fact]
         public void CalculatePositionQuantityFromRisk_SizesByLossBudgetOverStopDistance()
         {
