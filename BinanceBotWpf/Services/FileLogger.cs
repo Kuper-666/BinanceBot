@@ -23,7 +23,8 @@ namespace BinanceBotWpf.Services
         public void Log(string level, string source, string message)
         {
             if (_disposed) return;
-            if (level != "ERROR" && level != "CRIT") return;
+            // INFO/WARN тоже пишем: раньше отбрасывались, и bot_*.log оставались пустыми,
+            // из-за чего по логам нельзя было понять, что делал бот.
             lock (_lock)
             {
                 try

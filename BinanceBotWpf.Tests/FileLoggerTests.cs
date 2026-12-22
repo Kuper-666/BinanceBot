@@ -89,7 +89,7 @@ namespace BinanceBotWpf.Tests
         }
 
         [Fact]
-        public void Log_InfoAndWarn_NotWritten()
+        public void Log_InfoAndWarn_Written()
         {
             var logger = new FileLogger (_testDir);
             logger.Info ("Test", "info message");
@@ -99,8 +99,8 @@ namespace BinanceBotWpf.Tests
             string[] files = Directory.GetFiles (_testDir, "bot_*.log");
             Assert.True (files.Length > 0, "Log file should exist");
             string content = File.ReadAllText (files[0]);
-            Assert.DoesNotContain ("info message", content);
-            Assert.DoesNotContain ("warn message", content);
+            Assert.Contains ("info message", content);
+            Assert.Contains ("warn message", content);
         }
 
         [Fact]
