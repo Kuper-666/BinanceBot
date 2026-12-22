@@ -80,7 +80,7 @@ namespace BinanceBotWpf.Services
 
                 _log?.Invoke (formatted);
 
-                if (_fileLogger != null && logLevel >= LogLevel.Error)
+                if (_fileLogger != null && logLevel >= LogLevel.Information)
                 {
                     _fileLogger.Log (level, shortCategory, exception != null ? $"{message}\n{exception}" : message);
                 }

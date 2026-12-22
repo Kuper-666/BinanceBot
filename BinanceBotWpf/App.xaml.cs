@@ -25,9 +25,8 @@ namespace BinanceBotWpf
         {
             base.OnStartup (e);
 
-            WriteCrashLog ("[STARTUP] OnStartup entered");
-
             _fileLogger = new FileLogger ();
+            _fileLogger.Info ("App", "[STARTUP] OnStartup entered");
             ServiceLogger.Instance.SetFileLogger (_fileLogger);
             _fileLogger.Info ("App", "Запуск приложения");
 
@@ -42,8 +41,9 @@ namespace BinanceBotWpf
             TaskScheduler.UnobservedTaskException += (sender, args) =>
             {
                 string msg = $"[UnobservedTask] {args.Exception?.InnerException?.Message ?? args.Exception?.Message}";
-                _fileLogger?.Error ("Task", msg);
-                WriteCrashLog (msg);
+                // Обрыв WebSocket/транспорта — не краш: только запись в bot_*.log,
+                // без отдельного crash_*.log на каждый обрыв.
+                _fileLogger?.Warn ("Task", msg);
                 args.SetObserved ();
             };
 
@@ -137,15 +137,15 @@ namespace BinanceBotWpf
             }
 
             var services = new ServiceCollection ();
-            WriteCrashLog ("[STARTUP] Configuring services...");
+            _fileLogger?.Info ("App", "[STARTUP] Configuring services...");
             ConfigureServices (services, config, apiKey, apiSecret, isTestnet, minUsdcBalance, telegramBotToken, telegramChatId);
-            WriteCrashLog ("[STARTUP] Building provider...");
+            _fileLogger?.Info ("App", "[STARTUP] Building provider...");
             _serviceProvider = services.BuildServiceProvider ();
-            WriteCrashLog ("[STARTUP] Provider built OK");
+            _fileLogger?.Info ("App", "[STARTUP] Provider built OK");
 
-            WriteCrashLog ("[STARTUP] Resolving services...");
+            _fileLogger?.Info ("App", "[STARTUP] Resolving services...");
             var binanceClient = _serviceProvider.GetRequiredService<IBinanceClient> ();
-            WriteCrashLog ("[STARTUP] Syncing time...");
+            _fileLogger?.Info ("App", "[STARTUP] Syncing time...");
             await binanceClient.SyncTimeAsync ();
 
             string serverInfo;
@@ -158,11 +158,15 @@ namespace BinanceBotWpf
                 serverInfo = "Не удалось подключиться к серверу";
             }
 
-            WriteCrashLog ("[STARTUP] Resolving ViewModel and TradingService...");
+            _fileLogger?.Info ("App", "[STARTUP] Resolving ViewModel and TradingService...");
             var viewModel = _serviceProvider.GetRequiredService<MainWindowViewModel> ();
             var tradingService = _serviceProvider.GetRequiredService<TradingService> ();
-            WriteCrashLog ("[STARTUP] Setting logger...");
-            await tradingService.SetLoggerAsync (viewModel.AddLog);
+            _fileLogger?.Info ("App", "[STARTUP] Setting logger...");
+            await tradingService.SetLoggerAsync (msg =>
+            {
+                viewModel.AddLog (msg);
+                _fileLogger?.Info ("Bot", msg);
+            });
 
             // Wire Telegram 2FA authenticator to ViewModel
             var authenticator = tradingService.GetAuthenticator ();
@@ -176,7 +180,7 @@ namespace BinanceBotWpf
                 viewModel.SetAuthenticator (null, skipAuth: true);
             }
 
-            WriteCrashLog ("[STARTUP] Creating MainWindow...");
+            _fileLogger?.Info ("App", "[STARTUP] Creating MainWindow...");
             var mainWindow = new MainWindow (viewModel);
 
             try

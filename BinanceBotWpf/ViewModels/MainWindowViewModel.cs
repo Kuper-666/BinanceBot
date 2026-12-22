@@ -1226,6 +1226,9 @@ namespace BinanceBotWpf.ViewModels
 
         public void UpdateDrawdown(decimal currentBalance)
         {
+            // Нулевой/отрицательный баланс — это ещё не загруженные данные, а не
+            // просадка 100%: иначе maxDrawdown навсегда залипает на 100.
+            if (currentBalance <= 0) return;
             Application.Current.Dispatcher.Invoke (() =>
             {
                 if (currentBalance > _peakBalance) _peakBalance = currentBalance;
