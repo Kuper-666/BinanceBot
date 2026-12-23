@@ -1,7 +1,9 @@
 using BinanceBotWpf.Models;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 
@@ -22,6 +24,7 @@ namespace BinanceBotWpf.Services
         public decimal ActivationProfitPercent { get; set; } = 0.02m; // Активация при +2%
         public decimal TrailingStepPercent { get; set; } = 0.005m;    // Шаг трейлинга 0.5%
         private readonly ConcurrentDictionary<string, decimal> _lastTrailingPrice = new ();
+        private readonly PositionLoopGuard _loopGuard = new ();
 
         public decimal TrailingStopPercent { get; set; } = 0.02m;
         public decimal PartialClosePercent { get; set; } = 0.05m; // 5% профита -> частичная фиксация
@@ -90,6 +93,23 @@ namespace BinanceBotWpf.Services
 
                 if (price <= 0) continue;
 
+                // Фантомная позиция: актива на бирже уже нет (продан вручную
+                // или ордер исполнился вне бота), а учёт остался. Без снятия
+                // такой позиции цикл закрытия повторяется каждые 10 секунд.
+                if (pos.IsUnprotected || price <= pos.StopLossPrice || price >= pos.TakeProfitPrice)
+                {
+                    decimal? totalBalance = await GetTotalAssetBalanceAsync (sym);
+                    if (totalBalance.HasValue && _loopGuard.RegisterBalanceObservation (sym, totalBalance.Value, pos.Quantity))
+                    {
+                        _logger?.Invoke ($"🧹 {sym}: суммарный баланс актива {totalBalance.Value:F8} при позиции {pos.Quantity:F8} уже {PositionLoopGuard.PhantomObservationsRequired} проверки подряд — позиция фантомная, снимаю из учёта");
+                        _positionManager.Remove (sym);
+                        await _positionManager.SaveAsync ();
+                        _loopGuard.Forget (sym);
+                        _lastTrailingPrice.TryRemove (sym, out _);
+                        continue;
+                    }
+                }
+
                 // Если позиция осталась без OCO-защиты на бирже после прошлого сбоя — пробуем восстановить в первую очередь
                 if (pos.IsUnprotected)
                 {
@@ -109,7 +129,7 @@ namespace BinanceBotWpf.Services
 
                 // Проверка условий закрытия
                 string closeReason = GetCloseReason (pos, price);
-                if (closeReason != null)
+                if (closeReason != null && _loopGuard.TryRegisterCloseAttempt (sym, DateTime.UtcNow))
                 {
                     toClose.Add ((sym, closeReason));
                     _lastTrailingPrice.TryRemove (sym, out _);
@@ -117,6 +137,45 @@ namespace BinanceBotWpf.Services
             }
 
             return toClose;
+        }
+
+        /// <summary>
+        /// Суммарный баланс базового актива: free + locked на споте плюс Earn.
+        /// Null, если биржа не ответила: по отсутствию ответа фантом не определяем.
+        /// </summary>
+        private async Task<decimal?> GetTotalAssetBalanceAsync(string symbol)
+        {
+            try
+            {
+                string baseAsset = symbol.Replace ("USDC", "").Replace ("USDT", "");
+                JObject account = await _client.GetAccountInfoAsync ();
+                if (account?["balances"] == null) return null;
+
+                decimal total = 0;
+                foreach (JToken balance in account["balances"])
+                {
+                    if (balance["asset"]?.ToString () != baseAsset) continue;
+                    total += decimal.Parse (balance["free"]?.ToString () ?? "0", CultureInfo.InvariantCulture);
+                    total += decimal.Parse (balance["locked"]?.ToString () ?? "0", CultureInfo.InvariantCulture);
+                }
+
+                JArray earnPositions = await _client.GetFlexibleEarnBalanceAsync ();
+                if (earnPositions != null)
+                {
+                    foreach (JToken item in earnPositions)
+                    {
+                        if (item["asset"]?.ToString () != baseAsset) continue;
+                        total += decimal.Parse (item["totalAmount"]?.ToString () ?? "0", CultureInfo.InvariantCulture);
+                    }
+                }
+
+                return total;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Invoke ($"⚠️ {symbol}: не удалось сверить суммарный баланс актива ({ex.Message})");
+                return null;
+            }
         }
 
         private async Task UpdateTrailingStopAsync(string symbol, OpenPosition pos, decimal currentPrice)
